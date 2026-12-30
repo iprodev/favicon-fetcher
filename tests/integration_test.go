@@ -1,4 +1,4 @@
-// +build integration
+//go:build integration
 
 package tests
 
@@ -10,17 +10,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 const (
-	testServerAddr = "http://localhost:19090"
+	testServerAddr     = "http://localhost:19090"
 	serverStartTimeout = 10 * time.Second
 )
 
 var (
-	serverCmd *exec.Cmd
+	serverCmd   *exec.Cmd
 	serverReady bool
 )
 
@@ -57,7 +58,7 @@ func TestMain(m *testing.M) {
 
 func buildServer() error {
 	fmt.Println("Building server...")
-	cmd := exec.Command("go", "build", "-o", "test-server", "./cmd/server")
+	cmd := exec.Command("go", "build", "-o", "test-server", "../cmd/server")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -345,7 +346,7 @@ func TestIntegration_LargeNumberOfRequests(t *testing.T) {
 	// Stress test
 	numRequests := 100
 	done := make(chan bool, numRequests)
-	errors := 0
+	var errors atomic.Int64
 
 	start := time.Now()
 
@@ -354,7 +355,7 @@ func TestIntegration_LargeNumberOfRequests(t *testing.T) {
 			url := fmt.Sprintf("%s/favicons?domain=example.com&sz=%d", testServerAddr, 16+(i%4)*16)
 			resp, err := http.Get(url)
 			if err != nil || resp.StatusCode != 200 {
-				errors++
+				errors.Add(1)
 			}
 			if resp != nil {
 				resp.Body.Close()
@@ -370,7 +371,7 @@ func TestIntegration_LargeNumberOfRequests(t *testing.T) {
 	elapsed := time.Since(start)
 	t.Logf("Completed %d requests in %v (%.2f req/s)", numRequests, elapsed, float64(numRequests)/elapsed.Seconds())
 
-	if errors > 0 {
-		t.Errorf("Failed %d out of %d requests", errors, numRequests)
+	if errors.Load() > 0 {
+		t.Errorf("Failed %d out of %d requests", errors.Load(), numRequests)
 	}
 }

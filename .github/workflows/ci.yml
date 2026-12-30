@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Build tags of the released binaries: AVIF as plain Go code, see the README.
+  TAGS: wasm2go,nodynamic
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Formatting
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then echo "Run gofmt on:"; echo "$files"; exit 1; fi
+
+      - name: go.mod is tidy
+        run: go mod tidy -diff
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests
+        run: go test -race ./...
+
+      - name: Tests against the running server
+        run: go test -tags integration ./tests
+
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  build:
+    name: Build for every platform
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        env:
+          CGO_ENABLED: 0
+        run: |
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            echo "$platform"
+            GOOS=${platform%/*} GOARCH=${platform#*/} go build -tags "$TAGS" -o /dev/null ./cmd/server
+          done
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: docker build --build-arg VERSION=ci -t favicon-fetcher:ci .
+
+      - name: Start it and ask for an icon
+        run: |
+          docker run -d --name favicon -p 9090:9090 favicon-fetcher:ci
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:9090/health && break
+            sleep 1
+          done
+          curl -fsS -o icon.png 'http://localhost:9090/favicons?domain=github.com&sz=64'
+          file icon.png | grep -q 'PNG image data, 64 x 64'
+          docker logs favicon

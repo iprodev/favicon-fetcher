@@ -38,7 +38,7 @@ func TestDecodeICOPriorityOrdering(t *testing.T) {
 		// 1. Prioritize PNG entries over BMP
 		// 2. Among same format, prioritize larger sizes
 		// 3. Among same size, prioritize higher bit depth
-		
+
 		t.Skip("Requires actual ICO test files with multiple entries")
 	})
 }

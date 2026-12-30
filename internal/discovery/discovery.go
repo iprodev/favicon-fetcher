@@ -311,7 +311,7 @@ func getParentDomain(host string) string {
 	}
 
 	parts := strings.Split(host, ".")
-	
+
 	// Need at least 3 parts (sub.domain.tld)
 	if len(parts) < 3 {
 		return ""

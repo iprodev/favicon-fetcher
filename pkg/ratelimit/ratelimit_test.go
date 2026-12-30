@@ -7,13 +7,13 @@ import (
 
 func TestLimiter_Unlimited(t *testing.T) {
 	tests := []struct {
-		name            string
-		globalRate      int
-		globalBurst     int
-		ipRate          int
-		ipBurst         int
-		expectLimiter   bool
-		testRequests    int
+		name             string
+		globalRate       int
+		globalBurst      int
+		ipRate           int
+		ipBurst          int
+		expectLimiter    bool
+		testRequests     int
 		expectAllAllowed bool
 	}{
 		{

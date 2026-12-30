@@ -17,7 +17,7 @@ rm -f bin/favicon-server
 # Build
 echo ""
 echo "Compiling..."
-go build -v -ldflags="-s -w" -o favicon-server ./cmd/server
+go build -v -tags wasm2go,nodynamic -ldflags="-s -w" -o favicon-server ./cmd/server
 
 if [ $? -eq 0 ]; then
     echo ""
