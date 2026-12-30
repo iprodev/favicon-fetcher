@@ -20,6 +20,9 @@ import (
 	"faviconsvc/pkg/ratelimit"
 )
 
+// Version is set by the release build.
+var Version = "dev"
+
 var (
 	addrFlag        string
 	portFlag        int
@@ -33,9 +36,9 @@ var (
 	showHelp        bool
 	logLevel        string
 	// Rate limiting
-	rateLimit       int
-	rateLimitBurst  int
-	ipRateLimit     int
+	rateLimit        int
+	rateLimitBurst   int
+	ipRateLimit      int
 	ipRateLimitBurst int
 )
 
@@ -80,9 +83,9 @@ func main() {
 		if ipRateLimitBurst == 0 && ipRateLimit > 0 {
 			ipRateLimitBurst = ipRateLimit * 2
 		}
-		
+
 		rateLimiter = ratelimit.NewLimiter(rateLimit, rateLimitBurst, ipRateLimit, ipRateLimitBurst)
-		
+
 		// Log rate limiting configuration
 		if rateLimit > 0 && ipRateLimit > 0 {
 			logger.Info("Rate limiting enabled: global=%d/s (burst=%d), ip=%d/s (burst=%d)",
@@ -133,7 +136,7 @@ func main() {
 		if strings.HasPrefix(addr, ":") {
 			printAddr = "localhost" + addr
 		}
-		logger.Info("Starting favicon service on http://%s", printAddr)
+		logger.Info("Starting favicon service %s on http://%s", Version, printAddr)
 		logger.Info("Cache directory: %s (TTL: %v)", cacheDir, cacheTTL)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("Server error: %v", err)

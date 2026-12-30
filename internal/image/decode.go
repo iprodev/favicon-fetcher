@@ -111,7 +111,7 @@ func DecodeICOSelectLargest(b []byte) (image.Image, error) {
 				return img, nil
 			}
 		}
-		
+
 		// Try BMP (might not have alpha channel)
 		if img, err := bmp.Decode(bytes.NewReader(slice)); err == nil {
 			// BMP in ICO doesn't handle transparency well

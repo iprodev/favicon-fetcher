@@ -24,3 +24,12 @@ logs/
 .env
 .env.local
 .env.*.local
+
+# Build output and local data
+/bin/
+/dist/
+/favicon-server
+/tests/test-server
+/cache/
+/cache-dev/
+coverage.*

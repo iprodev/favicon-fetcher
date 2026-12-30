@@ -69,7 +69,7 @@ func purgeOnce(root string, ttl time.Duration, maxSize int64) {
 		}
 
 		base := filepath.Base(p)
-		
+
 		// Detect leftover temp files from atomic writes
 		if strings.HasPrefix(base, ".tmp-") {
 			tempFiles = append(tempFiles, p)
@@ -134,7 +134,7 @@ func purgeOnce(root string, ttl time.Duration, maxSize int64) {
 	}
 
 	if expiredCount > 0 || orphanMetaCount > 0 || tempFileCount > 0 {
-		logger.Info("Janitor purged %d expired, %d orphan meta, %d temp files", 
+		logger.Info("Janitor purged %d expired, %d orphan meta, %d temp files",
 			expiredCount, orphanMetaCount, tempFileCount)
 	}
 

@@ -18,7 +18,7 @@ if exist bin\favicon-server.exe del bin\favicon-server.exe
 REM Build
 echo.
 echo Compiling...
-go build -v -ldflags="-s -w" -o favicon-server.exe ./cmd/server
+go build -v -tags wasm2go,nodynamic -ldflags="-s -w" -o favicon-server.exe ./cmd/server
 
 if %ERRORLEVEL% EQU 0 (
     echo.

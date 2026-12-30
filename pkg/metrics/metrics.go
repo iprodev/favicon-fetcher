@@ -11,30 +11,30 @@ import (
 // Metrics holds all application metrics
 type Metrics struct {
 	// Request metrics
-	requestsTotal       uint64
-	requestsDuration    sync.Map // URL path -> []float64
-	requestsInFlight    int64
-	requestsByStatus    sync.Map // Status code -> count
-	
+	requestsTotal    uint64
+	requestsDuration sync.Map // URL path -> []float64
+	requestsInFlight int64
+	requestsByStatus sync.Map // Status code -> count
+
 	// Cache metrics
-	cacheHits           uint64
-	cacheMisses         uint64
-	cacheSize           int64
-	cacheEvictions      uint64
-	
+	cacheHits      uint64
+	cacheMisses    uint64
+	cacheSize      int64
+	cacheEvictions uint64
+
 	// Error metrics
-	errorsTotal         uint64
-	errorsByType        sync.Map // Error type -> count
-	
+	errorsTotal  uint64
+	errorsByType sync.Map // Error type -> count
+
 	// Icon fetch metrics
-	iconFetchesTotal    uint64
-	iconFetchDuration   sync.Map // Domain -> []float64
-	iconFetchErrors     uint64
-	
+	iconFetchesTotal  uint64
+	iconFetchDuration sync.Map // Domain -> []float64
+	iconFetchErrors   uint64
+
 	// Discovery metrics
 	candidatesFound     uint64
 	candidatesProcessed uint64
-	
+
 	mu sync.RWMutex
 }
 
@@ -74,10 +74,10 @@ func (m *Metrics) GetRequestsInFlight() int64 {
 
 func (m *Metrics) RecordRequestDuration(path string, duration time.Duration) {
 	ms := float64(duration) / float64(time.Millisecond)
-	
+
 	val, _ := m.requestsDuration.LoadOrStore(path, &sync.Map{})
 	durMap := val.(*sync.Map)
-	
+
 	bucket := getBucket(ms)
 	count, _ := durMap.LoadOrStore(bucket, new(uint64))
 	atomic.AddUint64(count.(*uint64), 1)
@@ -136,10 +136,10 @@ func (m *Metrics) IncIconFetchError() {
 
 func (m *Metrics) RecordIconFetchDuration(domain string, duration time.Duration) {
 	ms := float64(duration) / float64(time.Millisecond)
-	
+
 	val, _ := m.iconFetchDuration.LoadOrStore(domain, &sync.Map{})
 	durMap := val.(*sync.Map)
-	
+
 	bucket := getBucket(ms)
 	count, _ := durMap.LoadOrStore(bucket, new(uint64))
 	atomic.AddUint64(count.(*uint64), 1)
@@ -160,17 +160,17 @@ func (m *Metrics) AddCandidatesProcessed(count int) {
 func (m *Metrics) Handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		
+
 		// General info
 		writeMetric(w, "favicon_build_info", "gauge", 1, map[string]string{
 			"version": "1.0.0",
 		})
 		writeMetric(w, "favicon_uptime_seconds", "gauge", time.Since(startTime).Seconds(), nil)
-		
+
 		// Request metrics
 		writeMetric(w, "favicon_requests_total", "counter", atomic.LoadUint64(&m.requestsTotal), nil)
 		writeMetric(w, "favicon_requests_in_flight", "gauge", m.GetRequestsInFlight(), nil)
-		
+
 		// Write request duration histogram
 		m.requestsDuration.Range(func(key, value interface{}) bool {
 			path := key.(string)
@@ -186,7 +186,7 @@ func (m *Metrics) Handler() http.HandlerFunc {
 			})
 			return true
 		})
-		
+
 		// Write status code metrics
 		m.requestsByStatus.Range(func(key, value interface{}) bool {
 			status := key.(int)
@@ -197,14 +197,14 @@ func (m *Metrics) Handler() http.HandlerFunc {
 			})
 			return true
 		})
-		
+
 		// Cache metrics
 		writeMetric(w, "favicon_cache_hits_total", "counter", atomic.LoadUint64(&m.cacheHits), nil)
 		writeMetric(w, "favicon_cache_misses_total", "counter", atomic.LoadUint64(&m.cacheMisses), nil)
 		writeMetric(w, "favicon_cache_hit_rate", "gauge", m.GetCacheHitRate(), nil)
 		writeMetric(w, "favicon_cache_size_bytes", "gauge", atomic.LoadInt64(&m.cacheSize), nil)
 		writeMetric(w, "favicon_cache_evictions_total", "counter", atomic.LoadUint64(&m.cacheEvictions), nil)
-		
+
 		// Error metrics
 		writeMetric(w, "favicon_errors_total", "counter", atomic.LoadUint64(&m.errorsTotal), nil)
 		m.errorsByType.Range(func(key, value interface{}) bool {
@@ -215,11 +215,11 @@ func (m *Metrics) Handler() http.HandlerFunc {
 			})
 			return true
 		})
-		
+
 		// Icon fetch metrics
 		writeMetric(w, "favicon_icon_fetches_total", "counter", atomic.LoadUint64(&m.iconFetchesTotal), nil)
 		writeMetric(w, "favicon_icon_fetch_errors_total", "counter", atomic.LoadUint64(&m.iconFetchErrors), nil)
-		
+
 		// Discovery metrics
 		writeMetric(w, "favicon_candidates_found_total", "counter", atomic.LoadUint64(&m.candidatesFound), nil)
 		writeMetric(w, "favicon_candidates_processed_total", "counter", atomic.LoadUint64(&m.candidatesProcessed), nil)
@@ -229,10 +229,10 @@ func (m *Metrics) Handler() http.HandlerFunc {
 func writeMetric(w http.ResponseWriter, name, metricType string, value interface{}, labels map[string]string) {
 	// Write TYPE comment (once per metric name)
 	fmt.Fprintf(w, "# TYPE %s %s\n", name, metricType)
-	
+
 	// Write metric
 	fmt.Fprint(w, name)
-	
+
 	if len(labels) > 0 {
 		fmt.Fprint(w, "{")
 		first := true
@@ -245,9 +245,9 @@ func writeMetric(w http.ResponseWriter, name, metricType string, value interface
 		}
 		fmt.Fprint(w, "}")
 	}
-	
+
 	fmt.Fprint(w, " ")
-	
+
 	switch v := value.(type) {
 	case int:
 		fmt.Fprintf(w, "%d", v)
@@ -258,7 +258,7 @@ func writeMetric(w http.ResponseWriter, name, metricType string, value interface
 	case float64:
 		fmt.Fprintf(w, "%.6f", v)
 	}
-	
+
 	fmt.Fprint(w, "\n")
 }
 
@@ -279,14 +279,14 @@ func Middleware(next http.Handler) http.Handler {
 		m.IncRequests()
 		m.IncRequestInFlight()
 		defer m.DecRequestInFlight()
-		
+
 		start := time.Now()
-		
+
 		// Wrap response writer to capture status
 		sw := &statusWriter{ResponseWriter: w, status: 200}
-		
+
 		next.ServeHTTP(sw, r)
-		
+
 		duration := time.Since(start)
 		m.RecordRequestDuration(r.URL.Path, duration)
 		m.RecordRequestStatus(sw.status)

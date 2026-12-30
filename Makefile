@@ -5,7 +5,11 @@ BINARY_NAME=favicon-server
 BUILD_DIR=bin
 GO=go
 GOFLAGS=-v
-LDFLAGS=-ldflags="-s -w"
+# AVIF as plain Go code: faster to start and lighter to run than the default,
+# but the compiler needs about 5 GB of memory. See the README.
+TAGS=-tags wasm2go,nodynamic
+VERSION?=$(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS=-ldflags="-s -w -X main.Version=$(VERSION)"
 
 # Default target
 all: fmt vet lint test build
@@ -34,18 +38,18 @@ help:
 build:
 	@echo "Building $(BINARY_NAME) with full format support (PNG, WebP, AVIF)..."
 	@mkdir -p $(BUILD_DIR)
-	$(GO) build $(GOFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME) ./cmd/server
+	$(GO) build $(GOFLAGS) $(TAGS) $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME) ./cmd/server
 	@echo "Build complete: $(BUILD_DIR)/$(BINARY_NAME)"
 
 # Install to GOPATH/bin
 install:
 	@echo "Installing $(BINARY_NAME)..."
-	$(GO) install $(LDFLAGS) ./cmd/server
+	$(GO) install $(TAGS) $(LDFLAGS) ./cmd/server
 
 # Test targets
 test:
 	@echo "Running tests..."
-	$(GO) test -race -short ./...
+	$(GO) test -race ./...
 
 test-integration:
 	@echo "Running integration tests..."
@@ -101,23 +105,23 @@ dev:
 # Docker targets
 docker-build:
 	@echo "Building Docker image..."
-	docker build -t favicon-fetcher:latest .
+	docker build --build-arg VERSION=$(VERSION) -t favicon-fetcher:latest .
 
 docker-run:
 	@echo "Running Docker container..."
-	docker run -p 9090:9090 -v $(PWD)/cache:/cache favicon-fetcher:latest
+	docker run -p 9090:9090 -v favicon-cache:/app/cache favicon-fetcher:latest
 
 docker-compose-up:
 	@echo "Starting services with docker-compose..."
-	docker-compose up -d
+	docker compose up -d
 
 docker-compose-down:
 	@echo "Stopping services..."
-	docker-compose down
+	docker compose down
 
 docker-compose-logs:
 	@echo "Showing logs..."
-	docker-compose logs -f
+	docker compose logs -f
 
 # Clean target
 clean:
@@ -160,7 +164,7 @@ ci: deps fmt vet lint test
 release:
 	@echo "Building release version..."
 	@mkdir -p $(BUILD_DIR)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 ./cmd/server
-	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 $(GO) build -trimpath $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-amd64 ./cmd/server
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-windows-amd64.exe ./cmd/server
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath $(TAGS) $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 ./cmd/server
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 $(GO) build -trimpath $(TAGS) $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-amd64 ./cmd/server
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath $(TAGS) $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-windows-amd64.exe ./cmd/server
 	@echo "Release builds complete in $(BUILD_DIR)/"

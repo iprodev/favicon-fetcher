@@ -55,7 +55,7 @@ func main() {
 	pngData, contentType := image.EncodeByFormat(resized, "png")
 	if len(pngData) > 0 {
 		fmt.Printf("✅ PNG encoding successful: %d bytes, type=%s\n", len(pngData), contentType)
-		
+
 		// Optionally save output
 		outPath := *filePath + ".test.png"
 		if err := os.WriteFile(outPath, pngData, 0644); err == nil {

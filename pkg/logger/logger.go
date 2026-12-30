@@ -69,7 +69,7 @@ func (l *Logger) log(level Level, format string, v ...interface{}) {
 	timestamp := time.Now().Format("2006-01-02 15:04:05")
 	levelStr := levelNames[level]
 	msg := fmt.Sprintf(format, v...)
-	
+
 	line := fmt.Sprintf("[%s] %s: %s\n", timestamp, levelStr, msg)
 	l.out.Write([]byte(line))
 }

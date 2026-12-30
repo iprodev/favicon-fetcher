@@ -32,11 +32,11 @@ const (
 // Config holds configuration for the favicon handler.
 // It includes cache management, HTTP caching headers, and request deduplication.
 type Config struct {
-	CacheManager    *cache.Manager
-	BrowserMaxAge   time.Duration
-	CDNSMaxAge      time.Duration
-	UseETag         bool
-	fetchGroup      *cache.Group // Prevents thundering herd
+	CacheManager  *cache.Manager
+	BrowserMaxAge time.Duration
+	CDNSMaxAge    time.Duration
+	UseETag       bool
+	fetchGroup    *cache.Group // Prevents thundering herd
 }
 
 // NewConfig creates a new handler configuration with the specified settings.
