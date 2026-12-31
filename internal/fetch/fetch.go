@@ -10,8 +10,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http/httpproxy"
@@ -38,6 +40,8 @@ var (
 	// ErrNotIcon means that a website sent a page instead of an icon. Many do
 	// so for files that they do not have.
 	ErrNotIcon = errors.New("file is a web page")
+
+	errRedirects = errors.New("too many redirects")
 )
 
 // StatusError is the status of a response that is not a success.
@@ -47,35 +51,43 @@ func (e StatusError) Error() string {
 	return fmt.Sprintf("status %d %s", int(e), http.StatusText(int(e)))
 }
 
-// Reached reports whether a website answered at all, even if not as hoped.
+// lostError is an error that came after there was a connection to the website.
+type lostError struct{ error }
+
+func (e lostError) Unwrap() error { return e.error }
+
+// Reached reports whether there was a connection to the website, even if it did
+// not answer as hoped. If a page fails, other files may still work.
 func Reached(err error) bool {
 	var status StatusError
-	return err == nil || errors.As(err, &status) ||
-		errors.Is(err, ErrNotModified) || errors.Is(err, ErrTooLarge) || errors.Is(err, ErrNotIcon)
+	var lost lostError
+	return err == nil || errors.As(err, &status) || errors.As(err, &lost) || errors.Is(err, ErrNotModified)
 }
 
 // Exists reports whether there is anything to connect to under the name of a
 // website, as far as one can tell from the error.
 func Exists(err error) bool {
 	var dns *net.DNSError
-	return !errors.As(err, &dns) && !errors.Is(err, security.ErrNotPublic)
+	return Reached(err) || !errors.As(err, &dns) && !errors.Is(err, security.ErrNotPublic)
 }
 
 // Temporary reports whether it makes sense to try again soon.
 func Temporary(err error) bool {
-	if err == nil {
-		return false
+	for _, final := range []error{ErrNotModified, ErrTooLarge, ErrNotIcon, errRedirects, security.ErrNotPublic} {
+		if errors.Is(err, final) {
+			return false
+		}
 	}
 	var status StatusError
-	if errors.As(err, &status) {
-		return status >= 500 || status == http.StatusTooManyRequests || status == http.StatusRequestTimeout
-	}
 	var dns *net.DNSError
-	if errors.As(err, &dns) {
+	var cert *tls.CertificateVerificationError
+	switch {
+	case errors.As(err, &status):
+		return status >= 500 || status == http.StatusTooManyRequests || status == http.StatusRequestTimeout
+	case errors.As(err, &dns):
 		return !dns.IsNotFound
 	}
-	var cert *tls.CertificateVerificationError
-	return !Reached(err) && !errors.Is(err, security.ErrNotPublic) && !errors.As(err, &cert)
+	return err != nil && !errors.As(err, &cert)
 }
 
 // Version identifies the version of a file, so that it is only downloaded again
@@ -141,13 +153,13 @@ func New(o Options) *Client {
 				IdleConnTimeout:     10 * time.Second,
 
 				TLSHandshakeTimeout:    5 * time.Second,
-				ResponseHeaderTimeout:  8 * time.Second,
+				ResponseHeaderTimeout:  6 * time.Second,
 				MaxResponseHeaderBytes: 64 << 10,
 				WriteBufferSize:        2 << 10,
 			},
 			CheckRedirect: func(_ *http.Request, via []*http.Request) error {
 				if len(via) > maxRedirects {
-					return errors.New("too many redirects")
+					return errRedirects
 				}
 				return nil
 			},
@@ -263,6 +275,10 @@ func (c *Client) Icon(ctx context.Context, address string, known Version) ([]byt
 }
 
 func (c *Client) get(ctx context.Context, address, accept string, known Version) (*http.Response, error) {
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nil, err
@@ -277,6 +293,9 @@ func (c *Client) get(ctx context.Context, address, accept string, known Version)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if connected.Load() {
+			err = lostError{err}
+		}
 		return nil, err
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {

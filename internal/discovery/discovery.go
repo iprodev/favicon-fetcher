@@ -217,8 +217,6 @@ func (i Icon) LikelySize() int {
 		return i.Size
 	case i.Touch:
 		return 180
-	case strings.EqualFold(extension(i.URL), ".ico"):
-		return 48
 	}
 	return 64
 }

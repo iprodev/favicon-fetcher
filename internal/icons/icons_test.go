@@ -260,6 +260,73 @@ func TestSchemes(t *testing.T) {
 	w.asked("https://b.com/ https://b.com/i.png")
 }
 
+// Some websites break off or keep programs waiting, but only for pages.
+func TestLostPage(t *testing.T) {
+	for _, problem := range []string{"cut off", "no answer"} {
+		t.Run(problem, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newWorld(t)
+				w.web.Site("a.com", func(rw http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == "/favicon.ico":
+						_, _ = io.WriteString(rw, pngFile(32, red))
+					case problem == "no answer":
+						<-r.Context().Done()
+					default:
+						panic(http.ErrAbortHandler)
+					}
+				})
+				start := time.Now()
+				w.want("a.com", 32, Found, red)
+				if wait := time.Since(start); wait > 7*time.Second {
+					t.Errorf("the visitor waited %v", wait)
+				}
+				w.asked("https://a.com/ https://a.com/favicon.ico")
+			})
+		})
+	}
+}
+
+// If one has to sign in elsewhere, the page there has the icon of another service.
+func TestSignIn(t *testing.T) {
+	const icon = `<html><link rel=icon sizes=192x192 href=/i.png>`
+	for _, tt := range []struct {
+		to   string
+		size int
+		want color.NRGBA
+	}{
+		{"https://accounts.a.com/v3?x=1", 32, red},
+		{"https://accounts.a.com/v3?x=1", 128, red}, // scaled up, but the right one
+		{"https://www.b.com/en/Login", 32, red},
+		{"https://www.b.com/oauth2/start", 32, red},
+		{"https://www.a.com/docs", 32, blue},
+		{"https://www.b.com/authors/login-tips", 32, blue},
+		{"https://docs.a.com/login", 32, blue}, // the same website
+	} {
+		w := newWorld(t)
+		target, err := url.Parse(tt.to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.web.Files(target.Host, map[string]string{target.RequestURI(): icon, "/i.png": pngFile(192, blue)})
+		w.web.Site("docs.a.com", func(rw http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/favicon.ico":
+				_, _ = io.WriteString(rw, pngFile(32, red))
+			case "/login":
+				_, _ = io.WriteString(rw, icon)
+			case "/i.png":
+				_, _ = io.WriteString(rw, pngFile(192, blue))
+			default:
+				http.Redirect(rw, r, tt.to, http.StatusFound)
+			}
+		})
+		if got := colorOf(t, w.get("docs.a.com", tt.size, image.PNG), tt.size); got != tt.want {
+			t.Errorf("%s at %d pixels: the color is %v, want %v", tt.to, tt.size, got, tt.want)
+		}
+	}
+}
+
 // A website that sends errors to programs may still have an icon.
 func TestForbiddenPage(t *testing.T) {
 	w := newWorld(t)
