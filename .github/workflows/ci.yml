@@ -36,17 +36,49 @@ jobs:
       - name: go.mod is tidy
         run: go mod tidy -diff
 
-      - name: Vet
-        run: go vet ./...
-
       - name: Unit tests
         run: go test -race ./...
+
+      - name: Tests of the other kinds of builds
+        run: |
+          go test -tags noavif ./internal/image ./internal/icons ./internal/handler
+          go test -tags "$TAGS" ./internal/image ./internal/icons ./internal/handler
 
       - name: Tests against the running server
         run: go test -tags integration ./tests
 
       - name: Known vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16
+
+  engine:
+    name: SVG engine matches its source
+    # The compiler for another processor makes slightly different code.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build it again
+        run: |
+          sh internal/svg/rust/build.sh
+          git diff --stat --exit-code
 
   build:
     name: Build for every platform

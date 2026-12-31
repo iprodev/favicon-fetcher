@@ -1,36 +1,36 @@
 # Favicon Fetcher
 
-A high-performance, production-ready HTTP service for fetching, caching, and serving website favicons.
+A small, fast HTTP service that finds the icon of any website and serves it in the size and format you need.
 
-[![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![CI](https://github.com/iprodev/Favicon-Fetcher/actions/workflows/ci.yml/badge.svg)](https://github.com/iprodev/Favicon-Fetcher/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/iprodev/Favicon-Fetcher)](https://github.com/iprodev/Favicon-Fetcher/releases)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## Features
 
-- **Smart Discovery** - Automatically finds favicons from HTML `<link>` tags, Apple Touch Icons, and `/favicon.ico` fallback
-- **Multi-Format Support** - Reads ICO, SVG, PNG, JPEG, GIF, WebP, AVIF, BMP
-- **Modern Output Formats** - Serves PNG, WebP, or AVIF based on `Accept` header
-- **High-Quality SVG Rendering** - Uses [tdewolff/canvas](https://github.com/tdewolff/canvas) for accurate SVG rasterization
-- **3-Tier Caching** - Original images, resized versions, and fallback icons with configurable TTL
-- **Security First** - SSRF protection, private IP blocking, DNS rebinding prevention
-- **Production Ready** - Rate limiting, Prometheus metrics, graceful shutdown, Docker support
-- **Request Deduplication** - Singleflight pattern prevents thundering herd
+- **Finds the right icon** - `<link rel="icon">`, Apple touch icons, icons inside the page (`data:`), `/favicon.ico`, the front page and, for subdomains without an icon, the main domain
+- **Reads every common format** - ICO, SVG, PNG, JPEG, GIF, WebP, AVIF and BMP, recognized by content, not by name
+- **Serves PNG, WebP or AVIF** - whichever suits the `Accept` header and the size
+- **Fast** - 40,000 icons per second from memory on two cores; stored icons never wait for a website
+- **Light** - about 40 MB of memory when idle, and usually two short requests to each website per day
+- **Keeps working** - an old icon is used for a week if its website is down, and errors are only remembered for minutes
+- **Safe** - no access to private networks, and limits on the time, memory and requests that a website can cost
+- **Ready for production** - rate limiting, Prometheus metrics, graceful shutdown, Docker images for amd64 and arm64
 
 ## Quick Start
 
 ### Using Docker
 
 ```bash
-docker run -d -p 9090:9090 ghcr.io/iprodev/favicon-fetcher:latest
+docker run -d -p 9090:9090 -v favicon-cache:/app/cache ghcr.io/iprodev/favicon-fetcher:latest
 ```
 
 ### Using Docker Compose
 
 ```bash
 curl -O https://raw.githubusercontent.com/iprodev/Favicon-Fetcher/main/docker-compose.yml
-docker-compose up -d
+docker compose up -d
 ```
 
 ### Download Binary
@@ -54,77 +54,82 @@ chmod +x favicon-server-darwin-arm64
 ```bash
 git clone https://github.com/iprodev/Favicon-Fetcher.git
 cd Favicon-Fetcher
-go build -o favicon-server ./cmd/server
-./favicon-server
+make build
+./bin/favicon-server
 ```
+
+The compiler needs several GB of memory, see [Build](#build).
 
 ## Usage
 
-### Basic Usage
-
 ```bash
-# Fetch favicon by URL
+# By URL
 curl "http://localhost:9090/favicons?url=https://dignitydash.com" -o favicon.png
 
-# Fetch by domain
+# By domain
 curl "http://localhost:9090/favicons?domain=dignitydash.com" -o favicon.png
 
-# Specify size (16-256 pixels)
+# In another size (16-256 pixels)
 curl "http://localhost:9090/favicons?url=https://dignitydash.com&sz=64" -o favicon.png
 
-# Request WebP format
+# As WebP or AVIF
 curl -H "Accept: image/webp" "http://localhost:9090/favicons?url=https://dignitydash.com" -o favicon.webp
-
-# Request AVIF format (best compression)
 curl -H "Accept: image/avif" "http://localhost:9090/favicons?url=https://dignitydash.com" -o favicon.avif
 ```
 
-### API Endpoints
-
 | Endpoint | Description |
 |----------|-------------|
-| `GET /favicons` | Fetch and serve favicon |
+| `GET /favicons` | The icon of a website |
 | `GET /health` | Health check |
 | `GET /metrics` | Prometheus metrics |
 
-### Query Parameters
-
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `url` | - | Full URL (e.g., `https://example.com/page`) |
-| `domain` | - | Domain only (e.g., `example.com`) |
-| `sz` or `size` | 32 | Output size in pixels (16-256) |
+| `url` | - | Address of a page (e.g., `https://example.com/page`) |
+| `domain` | - | Only the domain (e.g., `example.com`) |
+| `sz` or `size` | 32 | Size in pixels (16-256) |
+
+There is always an answer: a website without an icon gets a globe. See the [API documentation](docs/API.md) for details.
+
+## Output Formats
+
+| `Accept` header | Below 64 pixels | From 64 pixels |
+|-----------------|-----------------|----------------|
+| Browsers with AVIF (`image/avif,image/webp,...,*/*`) | PNG | AVIF |
+| Browsers with WebP only | PNG | WebP |
+| `*/*`, `image/*`, `image/png` or none | PNG | PNG |
+| Only `image/avif` or only `image/webp` | that format | that format |
+
+Small icons are sent as PNG on purpose: at 16 pixels PNG is the smallest format, and at 32 pixels AVIF saves about 400 bytes but takes 50 times as long to make. From 64 pixels, AVIF files are 60-80% smaller than PNG.
 
 ## Configuration
-
-### Command-Line Flags
-
-```bash
-./favicon-server [flags]
-```
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-addr` | `:9090` | Listen address |
-| `-port` | `9090` | Port number |
-| `-cache-dir` | `./cache` | Cache directory |
-| `-cache-ttl` | `24h` | Cache TTL |
-| `-browser-max-age` | `=cache-ttl` | Browser cache duration |
-| `-cdn-smax-age` | `=browser-max-age` | CDN cache duration |
+| `-port` | `9090` | Port number (alternative to `-addr`) |
+| `-cache-dir` | `./cache` | Directory of the disk cache |
+| `-cache-ttl` | `24h` | Time after which a website is asked whether its icon has changed |
+| `-memory-cache-bytes` | `8388608` | Size of the memory cache (0=disabled) |
+| `-max-cache-size-bytes` | `0` | Size of the disk cache (0=unlimited) |
+| `-janitor-interval` | `30m` | How often to remove unused files from the disk cache (0=never) |
+| `-browser-max-age` | `=cache-ttl` | How long browsers keep an icon |
+| `-cdn-smax-age` | `=browser-max-age` | How long CDNs keep an icon |
 | `-etag` | `true` | Enable ETag support |
-| `-janitor-interval` | `30m` | Cache cleanup interval |
-| `-max-cache-size-bytes` | `0` | Max cache size (0=unlimited) |
-| `-rate-limit` | `0` | Global requests/sec (0=unlimited) |
-| `-ip-rate-limit` | `0` | Per-IP requests/sec (0=unlimited) |
+| `-rate-limit` | `0` | Requests per second in total (0=unlimited) |
+| `-rate-limit-burst` | `=2 × rate` | How many of them may come at once |
+| `-ip-rate-limit` | `0` | Requests per second for each IP address (0=unlimited) |
+| `-ip-rate-limit-burst` | `=2 × rate` | How many of them may come at once |
+| `-trusted-proxies` | `private` | Proxies whose `X-Forwarded-For` header is believed, see [Rate Limiting](docs/RateLimiting.md) |
 | `-log-level` | `info` | Log level (debug/info/warn/error) |
-
-### Environment Variables
+| `-version` | | Show the version and exit |
 
 | Variable | Description |
 |----------|-------------|
-| `PORT` | Alternative to `-port` flag |
-
-### Example Configurations
+| `PORT` | Port number, if there is no `-addr` or `-port` |
+| `CACHE_DIR` | Directory of the disk cache, if there is no `-cache-dir` |
+| `GOMEMLIMIT` | Memory that the server should stay below, e.g. `200MiB`. In a container with a memory limit this is set by itself |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | Proxy for visiting websites |
 
 **Development:**
 ```bash
@@ -136,157 +141,102 @@ curl -H "Accept: image/avif" "http://localhost:9090/favicons?url=https://dignity
 ./favicon-server \
   -addr :80 \
   -cache-dir /var/cache/favicons \
-  -cache-ttl 72h \
-  -browser-max-age 24h \
-  -cdn-smax-age 72h \
   -max-cache-size-bytes 10737418240 \
   -rate-limit 1000 \
-  -ip-rate-limit 100 \
-  -log-level info
+  -ip-rate-limit 100
 ```
 
-## Docker
+See the [deployment guide](docs/Deployment.md) for Docker, Kubernetes, systemd and nginx.
 
-### Docker Compose
+## How the Cache Works
 
-```yaml
-version: '3.8'
-services:
-  favicon-server:
-    image: ghcr.io/iprodev/favicon-fetcher:latest
-    ports:
-      - "9090:9090"
-    volumes:
-      - favicon-cache:/app/cache
-    environment:
-      - PORT=9090
-    restart: unless-stopped
+1. The first request for a website waits until its icon has been found and stored, at most 15 seconds.
+2. After that the answer comes from memory or from disk, without asking anyone, not even DNS.
+3. After `-cache-ttl` the old icon is still served at once, while the website is asked in the background whether it has changed. Mostly that takes two short requests and no image processing.
+4. If a website does not answer, it is asked again after 5 minutes. Until then it gets the globe or, if it had an icon in the last week, that one. A website without an icon is asked again after a quarter of the TTL, at most 6 hours.
 
-volumes:
-  favicon-cache:
-```
-
-### Build Custom Image
-
-```bash
-docker build -t favicon-fetcher .
-docker run -p 9090:9090 favicon-fetcher
-```
-
-## Output Formats
-
-The service negotiates output format based on the `Accept` header:
-
-| Accept Header | Output | Compression |
-|---------------|--------|-------------|
-| `image/avif` | AVIF | Best (35-60% of PNG) |
-| `image/webp` | WebP | Good (50-70% of PNG) |
-| `*/*` (default) | PNG | Baseline |
+Files that have not been used for twice the TTL are removed.
 
 ## Security
 
-Built-in protections:
-
-- **SSRF Protection** - Blocks private IPs (10.x, 172.16.x, 192.168.x), localhost, loopback
-- **DNS Rebinding Prevention** - Validates resolved IPs before connection
-- **Scheme Validation** - Only HTTP/HTTPS allowed
-- **Size Limits** - 4MB for images, 1MB for HTML
-- **Redirect Limits** - Maximum 8 redirects
-- **Request Timeout** - 12 seconds
+- **SSRF protection** - every connection is checked when it is made, on the address that is really used. Redirects and DNS rebinding do not get around it
+- **Only HTTP and HTTPS**, at most 8 redirects
+- **Limits for each file** - 4 MB for icons, 1 MB for pages, 10 seconds, and 48 MB of memory for decoding, checked before anything is decoded
+- **SVG in a sandbox** - 1 second, 48 MB of memory, no access to files or the network
+- **Few requests** - at most 5 of the icons that a page names are tried, whatever it lists
+- **Rate limits** that cannot be avoided with a made-up `X-Forwarded-For` header
 
 ## Monitoring
 
-### Health Check
-
 ```bash
-curl http://localhost:9090/health
-# {"status":"ok"}
-```
-
-### Prometheus Metrics
-
-```bash
+curl http://localhost:9090/health   # {"status":"ok"}
 curl http://localhost:9090/metrics
 ```
 
-Available metrics:
-- `favicon_requests_total` - Total requests
-- `favicon_requests_in_flight` - Current active requests
-- `favicon_cache_hits_total` / `favicon_cache_misses_total` - Cache statistics
-- `favicon_cache_hit_rate` - Cache hit ratio
-- `favicon_errors_total` - Error count by type
+The most useful metrics:
+
+- `favicon_requests_total`, `favicon_requests_in_flight`, `favicon_request_duration_milliseconds`
+- `favicon_cache_hits_total`, `favicon_cache_misses_total`, `favicon_cache_hit_rate`
+- `favicon_cache_size_bytes`, `favicon_cache_evictions_total`
+- `favicon_errors_by_type_total` - rate limits, failed downloads and unusable icons
 
 ## Architecture
 
 ```
 Favicon-Fetcher/
-├── cmd/server/          # Application entry point
+├── cmd/
+│   ├── server/          # The server
+│   └── ico-test/        # Shows what the server makes of an icon file
 ├── internal/
-│   ├── cache/          # 3-tier caching system
-│   ├── discovery/      # Favicon discovery from HTML
-│   ├── fetch/          # HTTP client with security
-│   ├── handler/        # HTTP handlers
-│   ├── image/          # Image processing (decode/encode/resize)
-│   └── security/       # SSRF protection, IP validation
+│   ├── handler/         # HTTP requests: parameters, formats, caching headers
+│   ├── icons/           # Finds, stores and refreshes the icons of websites
+│   ├── discovery/       # Which icons a page names, and which to try first
+│   ├── fetch/           # HTTP client with limits
+│   ├── security/        # Addresses that may be visited
+│   ├── cache/           # Memory cache, disk cache, shared work
+│   ├── image/           # Decoding, scaling and encoding
+│   ├── svg/             # SVG drawing with resvg, translated to Go
+│   └── webtest/         # A small internet for tests
 ├── pkg/
-│   ├── logger/         # Structured logging
-│   ├── metrics/        # Prometheus metrics
-│   └── ratelimit/      # Token bucket rate limiter
-└── tests/              # Integration tests
+│   ├── logger/
+│   ├── metrics/
+│   └── ratelimit/
+└── tests/               # Tests against the running server
 ```
 
 ## Development
 
-### Prerequisites
-
-- Go 1.22+
-- Make (optional)
-
 ### Build
 
-```bash
-make build
-# or
-go build -o favicon-server ./cmd/server
-```
+There are three kinds of builds. All of them are plain Go without cgo and make a single file without dependencies.
+
+| Command | AVIF | Compiler memory |
+|---------|------|-----------------|
+| `make build` | Translated to Go. This is what the releases contain | 4.5 GB |
+| `go build ./cmd/server` | Runs as WebAssembly. The first AVIF icon takes a second, and each needs more memory | 3 GB |
+| `go build -tags noavif ./cmd/server` | None. Half the size | 3 GB |
+
+On a computer with less memory, `GOGC=20 make build` needs about 40% less and takes twice as long.
 
 ### Test
 
 ```bash
-make test
-# or
-go test ./...
+make test               # unit tests
+make test-integration   # tests against the running server
+make bench              # benchmarks
+make lint               # requires golangci-lint 2
 ```
 
-### Lint
-
-```bash
-make lint
-# requires golangci-lint
-```
-
-## Changelog
-
-### v1.0.0
-
-- Initial release
-- Multi-format support: ICO, SVG, PNG, JPEG, GIF, WebP, AVIF, BMP
-- Output formats: PNG, WebP, AVIF
-- High-quality SVG rendering with tdewolff/canvas
-- 3-tier caching system
-- SSRF protection and security features
-- Rate limiting (global and per-IP)
-- Prometheus metrics
-- Docker support with multi-arch images
-- GitHub Actions CI/CD
+See [CONTRIBUTING.md](CONTRIBUTING.md) for more, and [CHANGELOG.md](CHANGELOG.md) for what has changed.
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+MIT License - see [LICENSE](LICENSE) for details. The licenses of the libraries in the SVG engine are in [internal/svg/engine/LICENSES.txt](internal/svg/engine/LICENSES.txt).
 
 ## Acknowledgments
 
-- [tdewolff/canvas](https://github.com/tdewolff/canvas) - SVG rendering
-- [go-ico](https://github.com/sergeymakinen/go-ico) - ICO decoding
-- [go-webp](https://github.com/kolesa-team/go-webp) - WebP encoding
-- [gen2brain/avif](https://github.com/gen2brain/avif) - AVIF encoding
+- [resvg](https://github.com/linebender/resvg) - SVG drawing
+- [wasm2go](https://github.com/ncruces/wasm2go) - translation of WebAssembly to Go
+- [gen2brain/avif](https://github.com/gen2brain/avif) - AVIF
+- [nativewebp](https://github.com/HugoSmits86/nativewebp) - WebP encoding
+- [golang.org/x/image](https://pkg.go.dev/golang.org/x/image) - scaling, WebP decoding and the Go fonts

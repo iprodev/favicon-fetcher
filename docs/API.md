@@ -1,314 +1,137 @@
-# Favicon Fetcher API Documentation
+# API
 
-## Overview
+The server listens on `http://localhost:9090` by default.
 
-Favicon Fetcher is a high-performance HTTP service for fetching, caching, and serving website favicons. It automatically discovers favicons from web pages, handles multiple formats, and provides intelligent caching.
+## GET /favicons
 
-## Base URL
+Returns the icon of a website.
 
+### Parameters
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `url` | - | Address of a page, e.g. `https://example.com/page`. Without a scheme, `https://` is added |
+| `domain` | - | Only the domain, e.g. `example.com`. Used if there is no `url` |
+| `sz` or `size` | 32 | Size in pixels. Values outside of 16-256 are moved to the nearest limit |
+
+International names such as `مثال.ایران` can be used as they are. Remember to encode the address if it has parameters of its own:
+
+```bash
+curl -G "http://localhost:9090/favicons" --data-urlencode "url=https://example.com/?a=1&b=2"
 ```
-http://localhost:9090
-```
 
-## Endpoints
-
-### GET /favicons
-
-Fetch and serve a favicon for a given URL or domain.
-
-#### Query Parameters
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `url` | string | Yes* | - | Full URL of the website (e.g., `https://example.com`) |
-| `domain` | string | Yes* | - | Domain name (e.g., `example.com`) - automatically adds https:// |
-| `sz` or `size` | integer | No | 32 | Output size in pixels (min: 16, max: 256) |
-
-*Either `url` or `domain` must be provided
-
-#### Headers
+### Request headers
 
 | Header | Description |
 |--------|-------------|
-| `Accept` | Specify preferred format. Supports `image/avif`, `image/webp`, and `image/png` |
-| `If-None-Match` | ETag for conditional requests (304 responses) |
+| `Accept` | Formats that the client can show, see [Formats](#formats) |
+| `If-None-Match` | `ETag` of the icon that the client has |
+| `If-Modified-Since` | `Last-Modified` of the icon that the client has |
 
-#### Response
+### Answers
 
-**Success (200 OK)**
+| Status | Meaning |
+|--------|---------|
+| 200 | An icon. If the website has none, does not answer or cannot be visited, it is a default icon (a globe) |
+| 304 | The client already has this icon |
+| 405 | Only `GET` and `HEAD` are allowed |
+| 429 | Over the [rate limit](RateLimiting.md). `Retry-After` says how many seconds to wait |
 
-Returns the favicon image in PNG or WebP format.
+| Header | Description |
+|--------|-------------|
+| `Content-Type` | `image/png`, `image/webp` or `image/avif` |
+| `Cache-Control` | How long the answer can be kept, see below |
+| `Surrogate-Control`, `Expires` | The same for CDNs and for old clients |
+| `ETag` | Changes when the icon changes |
+| `Last-Modified` | When the icon changed. Not sent with the default icon |
+| `Vary` | Always `Accept` |
 
-Headers:
-- `Content-Type`: `image/png` or `image/webp`
-- `Cache-Control`: Public cache directives
-- `ETag`: Entity tag for caching
-- `Last-Modified`: Last modification time
-- `Expires`: Cache expiration time
+How long an answer can be kept depends on what it is:
 
-**Not Modified (304)**
+| Answer | `max-age` | `s-maxage` |
+|--------|-----------|------------|
+| Icon of the website | `-browser-max-age` | `-cdn-smax-age` |
+| Default icon: the website has none, or the address is not a website | 1 hour | 1 hour |
+| Default icon: the website does not answer at the moment | 5 minutes | 5 minutes |
+| Old icon that is being checked, or whose website does not answer | 5 minutes | 5 minutes |
 
-Returned when the `If-None-Match` header matches the current ETag.
+Shorter settings win.
 
-**Examples**
+### Formats
 
-```bash
-# Fetch favicon by URL
-curl "http://localhost:9090/favicons?url=https://dignitydash.com"
-
-# Fetch favicon by domain
-curl "http://localhost:9090/favicons?domain=dignitydash.com"
-
-# Request specific size
-curl "http://localhost:9090/favicons?url=https://dignitydash.com&sz=64"
-
-# Request WebP format
-curl -H "Accept: image/webp" "http://localhost:9090/favicons?url=https://dignitydash.com"
-
-# Request AVIF format (best compression)
-curl -H "Accept: image/avif" "http://localhost:9090/favicons?url=https://dignitydash.com"
-
-# Conditional request with ETag
-curl -H "If-None-Match: \"abc123\"" "http://localhost:9090/favicons?url=https://dignitydash.com"
-```
-
-### GET /health
-
-Health check endpoint.
-
-#### Response
-
-**Success (200 OK)**
-
-```json
-{
-  "status": "ok"
-}
-```
-
-## Features
-
-### Icon Discovery
-
-The service automatically discovers favicons through multiple methods:
-
-1. **HTML parsing**: Searches for `<link rel="icon">`, `<link rel="apple-touch-icon">`, and shortcut icons
-2. **Root fallback**: Tries `/favicon.ico` at the domain root
-3. **Format prioritization**: Prefers SVG → PNG/ICO → other formats
-4. **Size matching**: Selects the icon closest to the requested size
-
-### Supported Formats
-
-**Input formats:**
-- ICO (with multi-resolution support)
-- SVG (rasterized to requested size)
-- PNG
-- JPEG
-- GIF
-- WebP
-- AVIF
-- BMP
-
-**Output formats:**
-- PNG (default)
-- WebP (when requested via Accept header)
-- AVIF (when requested via Accept header, best compression)
-
-### Caching
-
-**Three-tier cache system:**
-
-1. **Original cache**: Stores raw downloaded icons
-2. **Resized cache**: Stores processed/resized versions
-3. **Fallback cache**: Default globe icon
-
-**Cache features:**
-- Configurable TTL (default: 24 hours)
-- HTTP conditional requests (ETag, Last-Modified)
-- Automatic cleanup (janitor process)
-- Size-based eviction
-- Atomic writes for consistency
-
-### Security
-
-**Built-in protections:**
-- Blocks private IP ranges (RFC 1918)
-- Blocks localhost and loopback addresses
-- DNS validation before requests
-- Scheme validation (HTTP/HTTPS only)
-- Redirect limits (max 8)
-- Size limits (4MB for images, 1MB for HTML)
-- Request timeouts (12 seconds)
-
-## Configuration
-
-### Command-Line Flags
+Icons below 64 pixels are PNG files if the client accepts PNG, directly or as `image/*` or `*/*`. At this size PNG is as small or almost as small as the other formats, and needs far less work on both sides. In all other cases the answer is the first of these that the client names: `image/avif`, `image/webp`, PNG. A weight of 0 (`image/avif;q=0`) means that the client does not want a format.
 
 ```bash
-./server [flags]
+curl -H "Accept: image/avif,image/webp,*/*" "http://localhost:9090/favicons?domain=example.com&sz=32"    # PNG
+curl -H "Accept: image/avif,image/webp,*/*" "http://localhost:9090/favicons?domain=example.com&sz=128"   # AVIF
+curl -H "Accept: image/avif" "http://localhost:9090/favicons?domain=example.com&sz=32"                   # AVIF
 ```
 
-| Flag | Type | Default | Description |
-|------|------|---------|-------------|
-| `-addr` | string | - | Listen address (e.g., `:9090`, `0.0.0.0:8080`) |
-| `-port` | int | - | Port number (alternative to `-addr`) |
-| `-cache-dir` | string | `./cache` | Directory for cache storage |
-| `-cache-ttl` | duration | `24h` | Time-to-live for cache entries |
-| `-browser-max-age` | duration | `cache-ttl` | Browser cache duration (Cache-Control: max-age) |
-| `-cdn-smax-age` | duration | `browser-max-age` | CDN cache duration (Cache-Control: s-maxage) |
-| `-etag` | bool | `true` | Enable ETag support |
-| `-janitor-interval` | duration | `30m` | Cache cleanup interval (0 to disable) |
-| `-max-cache-size-bytes` | int64 | `0` | Maximum cache size in bytes (0 = unlimited) |
-| `-log-level` | string | `info` | Log level (debug, info, warn, error) |
-| `-help` | bool | `false` | Show help and exit |
+## GET /health
 
-### Environment Variables
+Returns `200` and `{"status":"ok"}` as long as the server runs. It is never rate limited.
 
-- `PORT`: Alternative to `-port` flag
+## GET /metrics
 
-### Examples
+Returns metrics in the text format of Prometheus. It is never rate limited, so do not make it public.
 
-```bash
-# Basic usage
-./server
+| Metric | Type | Description |
+|--------|------|-------------|
+| `favicon_build_info{version}` | gauge | Version of the server |
+| `favicon_uptime_seconds` | gauge | Time since the start |
+| `favicon_requests_total` | counter | Requests answered |
+| `favicon_requests_in_flight` | gauge | Requests being answered |
+| `favicon_requests_by_status_total{status,code}` | counter | Requests answered, by status |
+| `favicon_request_duration_milliseconds{path}` | histogram | Time to answer a request. The path is `/favicons`, `/health`, `/metrics` or `other` |
+| `favicon_cache_hits_total` | counter | Icons served without visiting a website |
+| `favicon_cache_hits_by_tier_total{tier}` | counter | The same, from `memory` and from `disk` |
+| `favicon_cache_misses_total` | counter | Requests that waited for a website |
+| `favicon_cache_hit_rate` | gauge | Part of the icons served without visiting a website |
+| `favicon_cache_size_bytes` | gauge | Size of the disk cache at the last cleaning |
+| `favicon_cache_evictions_total` | counter | Files removed from the disk cache |
+| `favicon_icon_fetches_total` | counter | Icons downloaded |
+| `favicon_icon_fetch_errors_total` | counter | Icons that could not be downloaded |
+| `favicon_candidates_found_total` | counter | Icons named by web pages |
+| `favicon_candidates_processed_total` | counter | Icons that were tried |
+| `favicon_errors_total` | counter | Errors of any type |
+| `favicon_errors_by_type_total{type}` | counter | `rate_limit_ip`, `rate_limit_global`, `icon_fetch`, `icon_unusable` |
 
-# Custom port
-./server -port 8080
+## Where icons come from
 
-# Custom cache directory and TTL
-./server -cache-dir /var/cache/favicons -cache-ttl 48h
+1. The icons that the page names with `<link rel="icon">` and `<link rel="apple-touch-icon">`. SVG files are tried first, then the smallest icon that is large enough, then the largest of the others. Icons for dark pages are tried last
+2. The icons that the front page names, if the page names none
+3. `/favicon.ico`, if there is nothing yet or only something smaller than requested
+4. The same for the main domain, if a subdomain has no icon at all: `example.com` for `app.example.com`. Names that many share, such as `github.io` and `co.uk`, do not count
 
-# Disable janitor
-./server -janitor-interval 0
+If a website does not answer over HTTPS, HTTP is tried, and the other way round.
 
-# Maximum cache size (1GB)
-./server -max-cache-size-bytes 1073741824
+A file that is broken, blank or in fact a web page is skipped. Text in SVG files is drawn with the Go fonts, which have Latin, Greek and Cyrillic letters. A file with other text, such as emoji, is skipped too, so that the next icon is used.
 
-# Debug logging
-./server -log-level debug
+## Examples
 
-# Production configuration
-./server -addr :80 \
-  -cache-dir /var/cache/favicons \
-  -cache-ttl 72h \
-  -browser-max-age 24h \
-  -cdn-smax-age 72h \
-  -max-cache-size-bytes 10737418240 \
-  -log-level info
-```
-
-## Building
-
-### Build
-
-```bash
-# Full format support (PNG, WebP, AVIF)
-go build -o server ./cmd/server
-```
-
-All formats are included by default. No build tags needed.
-
-## Error Handling
-
-### Fallback Behavior
-
-When a favicon cannot be fetched or processed:
-1. Returns a default globe icon
-2. HTTP 200 status (not 404)
-3. Proper caching headers
-
-This ensures the service never fails completely and provides a consistent user experience.
-
-### Blocked URLs
-
-Requests to blocked URLs (localhost, private IPs, etc.) return the fallback icon with HTTP 200.
-
-## Performance
-
-### Recommendations
-
-- Use a CDN or reverse proxy (nginx, Cloudflare) in front of the service
-- Enable AVIF for modern browsers (40-60% smaller files, best compression)
-- Enable WebP for broader browser support (30-50% smaller files)
-- Set appropriate cache TTLs based on your use case
-- Monitor cache size and adjust limits as needed
-- Use the janitor to prevent unbounded cache growth
-
-### Monitoring
-
-Check the `/health` endpoint for availability:
-
-```bash
-curl http://localhost:9090/health
-```
-
-Review logs for:
-- Request patterns and latency
-- Cache hit/miss rates
-- Janitor cleanup activity
-- Failed fetches and errors
-
-## Common Use Cases
-
-### Website Favicon Display
+### HTML
 
 ```html
-<img src="http://localhost:9090/favicons?url=https://example.com" 
-     alt="favicon" 
-     width="32" 
-     height="32">
+<img src="http://localhost:9090/favicons?domain=example.com&sz=32"
+     srcset="http://localhost:9090/favicons?domain=example.com&sz=64 2x"
+     alt="" width="32" height="32" loading="lazy">
 ```
 
-### Bookmark Manager
-
-```javascript
-fetch(`http://localhost:9090/favicons?domain=${domain}&sz=64`)
-  .then(response => response.blob())
-  .then(blob => {
-    const img = document.createElement('img');
-    img.src = URL.createObjectURL(blob);
-    document.body.appendChild(img);
-  });
-```
-
-### Browser Extension
+### Browser extension
 
 ```javascript
 chrome.bookmarks.getRecent(10, (bookmarks) => {
-  bookmarks.forEach(bookmark => {
-    const faviconUrl = `http://localhost:9090/favicons?url=${bookmark.url}&sz=16`;
-    // Display favicon
-  });
+  for (const { url } of bookmarks) {
+    const icon = `http://localhost:9090/favicons?sz=16&url=${encodeURIComponent(url)}`;
+    // Show the icon
+  }
 });
 ```
 
 ## Troubleshooting
 
-### No favicon returned
+**The answer is a globe although the website has an icon.** Start the server with `-log-level debug`. It then says for each file why it was not used. Some websites do not answer to programs at all.
 
-1. Check if the website has a favicon
-2. Verify the URL is accessible (not blocked by firewall)
-3. Check logs for DNS resolution issues
-4. Ensure the service has internet access
+**An icon is out of date.** The website is asked after `-cache-ttl`, and browsers keep the icon for `-browser-max-age`. To start over, delete the cache directory.
 
-### Cache not working
-
-1. Verify cache directory permissions
-2. Check available disk space
-3. Review cache TTL settings
-4. Ensure janitor isn't too aggressive
-
-### High memory usage
-
-1. Reduce `-max-cache-size-bytes`
-2. Decrease `-cache-ttl`
-3. Lower `-janitor-interval` for more frequent cleanup
-4. Monitor for large favicon files
-
-## License
-
-[Add your license information here]
-
-## Support
-
-[Add your support/contact information here]
+**The server uses more memory than expected.** Set `GOMEMLIMIT`, or a memory limit for the container. `-memory-cache-bytes` only limits the stored icons. While new icons are being made, 100-200 MB are normal without a limit, and they are returned a few seconds later.

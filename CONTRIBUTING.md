@@ -41,10 +41,11 @@ This project adheres to a code of conduct. By participating, you are expected to
 
 ### Prerequisites
 
-- Go 1.22 or higher
+- Go 1.26 or higher
 - Git
-- (Optional) libwebp for WebP support
+- About 3 GB of memory for the compiler
 - Make (optional, for convenience)
+- [golangci-lint](https://golangci-lint.run/) 2 (optional)
 
 ### Install Dependencies
 
@@ -56,11 +57,11 @@ go mod tidy
 ### Build
 
 ```bash
-# Standard build
+# Quick, for development
 go build -o favicon-server ./cmd/server
 
-# With WebP support
-go build -tags webp -o favicon-server ./cmd/server
+# As in the releases, see "Build" in the README
+make build
 ```
 
 ### Run Locally
@@ -128,11 +129,15 @@ go test ./...
 # With coverage
 go test -cover ./...
 
-# Verbose output
-go test -v ./tests
+# One package, or one test
+go test -v ./internal/icons
+go test -v ./internal/icons -run TestRefresh
 
-# Specific test
-go test -v ./tests -run TestFaviconHandler_ETag
+# Against the running server
+go test -tags integration ./tests
+
+# Random input, for the code that reads files of websites
+go test ./internal/image -run - -fuzz FuzzRender -fuzztime 1m
 ```
 
 ### Write Tests
@@ -140,7 +145,7 @@ go test -v ./tests -run TestFaviconHandler_ETag
 - Add unit tests for new features
 - Ensure test coverage doesn't decrease
 - Use table-driven tests when appropriate
-- Mock external dependencies
+- Do not use the network. `internal/webtest` is a small internet for tests, and `testing/synctest` lets days pass in no time
 
 **Example:**
 ```go
@@ -172,7 +177,7 @@ func TestNewFeature(t *testing.T) {
 ### Benchmark Tests
 
 ```bash
-go test -bench=. ./tests
+go test -run - -bench . -benchmem ./internal/...
 ```
 
 ## Submitting Changes
@@ -187,8 +192,8 @@ go test -bench=. ./tests
 
 2. **Run tests**:
    ```bash
-   go test ./...
-   go vet ./...
+   go test -race ./...
+   golangci-lint run ./...
    ```
 
 3. **Commit your changes**:
