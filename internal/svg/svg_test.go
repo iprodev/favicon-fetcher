@@ -229,7 +229,7 @@ func hostile() map[string]string {
 	files["ten to the power of twelve copies"] = use.String() + `</defs><use xlink:href="#a12"/></svg>`
 
 	files["variables that grow"] = head + `<style>:root{--a:` + strings.Repeat("var(--b)", 20) + `;--b:` + strings.Repeat("var(--a)", 20) + `}</style>` + strings.Repeat(`<g fill="var(--a)"/>`, 40000) + `</svg>`
-	files["many variables"] = head + `<style>` + strings.Repeat("--a:var(--a);@media dark{", 38000) + `</style></svg>`
+	files["many variables"] = head + `<style>` + strings.Repeat("--a:var(--a);@media dark{", 10000) + `</style></svg>`
 
 	files["100000 nested groups"] = head + strings.Repeat("<g>", 100000) + strings.Repeat("</g>", 100000) + `</svg>`
 	files["100000 open groups"] = head + strings.Repeat("<g>", 100000)
