@@ -1,167 +1,171 @@
-// Package security provides security validations and protections against
-// common web vulnerabilities including SSRF, DNS rebinding, and private IP access.
+// Package security keeps the server from being used to reach private networks.
+//
+// Every connection is checked at the moment it is made, on the address that is
+// really used. So neither a redirect nor a name that changes its address in
+// between can get around the check.
 package security
 
 import (
-	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
-	"time"
+	"syscall"
+
+	"golang.org/x/net/idna"
 )
 
-var blockedNets []*net.IPNet
+// maxURL is the longest page address accepted, the same as in most browsers and CDNs.
+const maxURL = 2048
 
-func init() {
-	// Block private ranges
-	for _, cidr := range []string{
-		"127.0.0.0/8", "::1/128",
-		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-		"169.254.0.0/16", "100.64.0.0/10",
-		"0.0.0.0/8", "224.0.0.0/4", "240.0.0.0/4",
-		"::/128", "fe80::/10", "fc00::/7", "ff00::/8",
+var (
+	// ErrInvalidURL means that an address cannot be used.
+	ErrInvalidURL = errors.New("invalid address")
+	// ErrNotPublic means that an address is not on the public internet.
+	ErrNotPublic = errors.New("address is not public")
+)
+
+// reserved lists the ranges that are not on the public internet, apart from
+// those that netip.Addr has methods for.
+var reserved = func() (list []netip.Prefix) {
+	for _, s := range []string{
+		"0.0.0.0/8",       // this network
+		"100.64.0.0/10",   // shared by providers
+		"192.0.0.0/24",    // protocol assignments
+		"192.0.2.0/24",    // documentation
+		"192.88.99.0/24",  // 6to4 relays
+		"198.18.0.0/15",   // benchmarks
+		"198.51.100.0/24", // documentation
+		"203.0.113.0/24",  // documentation
+		"240.0.0.0/4",     // future use and broadcast
+		"100::/64",        // discard
+		"2001::/23",       // protocol assignments, with Teredo
+		"2001:db8::/32",   // documentation
+		"3fff::/20",       // documentation
+		"5f00::/16",       // segment routing
+		"fec0::/10",       // former site-local
+		"64:ff9b:1::/48",  // translation inside a network
 	} {
-		if _, n, err := net.ParseCIDR(cidr); err == nil {
-			blockedNets = append(blockedNets, n)
+		list = append(list, netip.MustParsePrefix(s))
+	}
+	return list
+}()
+
+var (
+	nat64  = netip.MustParsePrefix("64:ff9b::/96")
+	sixTo4 = netip.MustParsePrefix("2002::/16")
+)
+
+// IsPublic reports whether an address is on the public internet.
+func IsPublic(ip netip.Addr) bool {
+	ip = ip.Unmap().WithZone("")
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	for _, p := range reserved {
+		if p.Contains(ip) {
+			return false
 		}
 	}
+	// Some IPv6 addresses stand for an IPv4 address. That one counts.
+	b := ip.As16()
+	if nat64.Contains(ip) {
+		return IsPublic(netip.AddrFrom4([4]byte(b[12:])))
+	}
+	if sixTo4.Contains(ip) {
+		return IsPublic(netip.AddrFrom4([4]byte(b[2:6])))
+	}
+	return true
 }
 
-// IsBlockedIP checks if an IP address is in a blocked network range.
-// Blocked ranges include private IPs (RFC 1918), localhost, link-local,
-// and other reserved ranges.
+// IsBlockedIP reports whether an address must not be connected to.
 func IsBlockedIP(ip net.IP) bool {
-	for _, n := range blockedNets {
-		if n.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	addr, ok := netip.AddrFromSlice(ip)
+	return !ok || !IsPublic(addr)
 }
 
-// IsAllowedScheme checks if a URL uses an allowed scheme.
-// Only HTTP and HTTPS schemes are permitted.
+// DialControl refuses connections to addresses that are not public. It is made
+// for net.Dialer.Control, which runs after the name has been looked up.
+func DialControl(_, address string, _ syscall.RawConn) error {
+	to, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return err
+	}
+	if !IsPublic(to.Addr()) {
+		return fmt.Errorf("%w: %s", ErrNotPublic, to.Addr())
+	}
+	return nil
+}
+
+// IsAllowedScheme reports whether an address starts with http or https.
 func IsAllowedScheme(u *url.URL) bool {
 	return u != nil && (u.Scheme == "http" || u.Scheme == "https")
 }
 
-// NormalizeURL parses and validates a URL string, adding https:// if no scheme is present.
-// It performs multiple security checks:
-//   - Validates the URL format
-//   - Checks for empty hostname
-//   - Validates scheme (HTTP/HTTPS only)
-//   - Blocks localhost
-//   - Blocks private IP addresses
-//   - Performs DNS resolution and validates resolved IPs
-//
-// Returns the parsed URL and nil if valid, or nil and an error if validation fails.
+// hostNames converts international names, such as مثال.ایران, to the form that is used in DNS.
+var hostNames = idna.New(idna.MapForLookup(), idna.Transitional(false), idna.StrictDomainName(false), idna.VerifyDNSLength(true))
+
+// NormalizeURL turns what a visitor typed into the address of a page. It adds
+// https:// if there is no scheme and makes equal addresses look equal. Names
+// are not looked up here: the check that counts is DialControl.
 func NormalizeURL(in string) (*url.URL, error) {
+	in = strings.TrimSpace(in)
+	if len(in) > maxURL {
+		return nil, fmt.Errorf("%w: too long", ErrInvalidURL)
+	}
 	if !strings.Contains(in, "://") {
-		in = "https://" + in
+		in = "https://" + strings.TrimPrefix(in, "//")
 	}
 	u, err := url.Parse(in)
 	if err != nil {
-		return nil, err
-	}
-	if u.Hostname() == "" {
-		return nil, errors.New("empty hostname")
+		return nil, fmt.Errorf("%w: %w", ErrInvalidURL, err)
 	}
 	if !IsAllowedScheme(u) {
-		return nil, errors.New("only http/https allowed")
+		return nil, fmt.Errorf("%w: only http and https", ErrInvalidURL)
 	}
 
-	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") {
-		return nil, errors.New("localhost not allowed")
+	host, err := normalizeHost(u.Hostname())
+	if err != nil {
+		return nil, err
 	}
-
-	if ip := net.ParseIP(host); ip != nil {
-		if IsBlockedIP(ip) {
-			return nil, errors.New("private ip not allowed")
-		}
-		return u, nil
+	port := u.Port()
+	if port == "80" && u.Scheme == "http" || port == "443" && u.Scheme == "https" {
+		port = ""
 	}
-
-	if !strings.Contains(host, ".") {
-		return nil, errors.New("hostname must contain a dot")
+	switch {
+	case port != "":
+		u.Host = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		u.Host = "[" + host + "]"
+	default:
+		u.Host = host
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil || len(ips) == 0 {
-		return nil, errors.New("hostname not resolvable")
+	if u.Path == "" {
+		u.Path = "/"
 	}
-
-	for _, ipa := range ips {
-		if !IsBlockedIP(ipa.IP) {
-			return u, nil
-		}
-	}
-	return nil, errors.New("hostname resolves to private range only")
+	u.User, u.Fragment, u.RawFragment = nil, "", ""
+	return u, nil
 }
 
-// ValidatedDialContext performs DNS resolution and validates IPs before connecting.
-// This prevents DNS rebinding attacks by resolving and validating in a single atomic operation.
-//
-// The function:
-//   - Validates IP addresses immediately after resolution
-//   - Uses a short DNS lookup timeout to prevent timing attacks
-//   - Connects directly to the validated IP to bypass subsequent DNS lookups
-//   - Filters out all blocked IP addresses
-//
-// Returns a network connection or an error if all resolved IPs are blocked.
-func ValidatedDialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-
-	dialer := &net.Dialer{
-		Timeout: 7 * time.Second,
-		// Force a fresh DNS lookup every time to prevent caching issues
-		Resolver: &net.Resolver{
-			PreferGo: true,
-		},
-	}
-
-	// If host is already an IP address, validate it directly
-	if ip := net.ParseIP(host); ip != nil {
-		if IsBlockedIP(ip) {
-			return nil, errors.New("blocked ip")
+func normalizeHost(host string) (string, error) {
+	host = strings.TrimSuffix(host, ".")
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !IsPublic(ip) {
+			return "", fmt.Errorf("%w: %s", ErrNotPublic, ip)
 		}
-		return dialer.DialContext(ctx, network, address)
+		return ip.WithZone("").String(), nil
 	}
-
-	// Resolve hostname to IPs
-	// Using a short timeout to prevent DNS rebinding timing attacks
-	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	name, err := hostNames.ToASCII(host)
 	if err != nil {
-		return nil, err
+		return "", fmt.Errorf("%w: %w", ErrInvalidURL, err)
 	}
-
-	if len(ips) == 0 {
-		return nil, errors.New("hostname did not resolve to any ips")
+	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
+		return "", fmt.Errorf("%w: %s", ErrNotPublic, name)
 	}
-
-	// Validate all resolved IPs before attempting connection
-	// This prevents connecting even if first IP is blocked
-	var allowedIP net.IP
-	for _, ipa := range ips {
-		if !IsBlockedIP(ipa.IP) {
-			allowedIP = ipa.IP
-			break
-		}
+	if !strings.Contains(name, ".") || strings.ContainsAny(name, " \t\"'<>\\%") {
+		return "", fmt.Errorf("%w: %q is not a host name", ErrInvalidURL, name)
 	}
-
-	if allowedIP == nil {
-		return nil, errors.New("all resolved ips are blocked")
-	}
-
-	// Connect directly to the validated IP to prevent DNS rebinding
-	// This bypasses any subsequent DNS lookups
-	return dialer.DialContext(ctx, network, net.JoinHostPort(allowedIP.String(), port))
+	return name, nil
 }

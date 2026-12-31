@@ -1,6 +1,10 @@
+// A small tool that shows what the server makes of an icon file.
+//
+// Usage: go run ./cmd/ico-test -file path/to/favicon.ico [-size 32]
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -8,62 +12,43 @@ import (
 	"faviconsvc/internal/image"
 )
 
-// Simple CLI tool to test ICO decoding
-// Usage: go run cmd/ico-test/main.go -file path/to/favicon.ico
-
 func main() {
-	filePath := flag.String("file", "", "Path to ICO file to test")
+	path := flag.String("file", "", "icon file to test (ICO, PNG, SVG, ...)")
+	size := flag.Int("size", 32, "size of the result")
 	flag.Parse()
-
-	if *filePath == "" {
-		fmt.Println("Usage: go run cmd/ico-test/main.go -file path/to/favicon.ico")
+	if *path == "" || *size < 1 || *size > image.MaxSize {
+		flag.Usage()
+		os.Exit(2)
+	}
+	if err := convert(*path, *size); err != nil {
+		fmt.Fprintf(os.Stderr, "❌ %s: %v\n", *path, err)
 		os.Exit(1)
 	}
+}
 
-	// Read ICO file
-	data, err := os.ReadFile(*filePath)
+func convert(path string, size int) error {
+	file, err := os.ReadFile(path)
 	if err != nil {
-		fmt.Printf("Error reading file: %v\n", err)
-		os.Exit(1)
+		return err
 	}
-
-	fmt.Printf("Testing ICO file: %s (%d bytes)\n", *filePath, len(data))
-
-	// Try to decode
-	img, err := image.DecodeICOSelectLargest(data)
+	ctx := context.Background()
+	icon, natural, err := image.Render(ctx, file, size)
 	if err != nil {
-		fmt.Printf("❌ Decode failed: %v\n", err)
-		os.Exit(1)
+		return err
 	}
-
-	fmt.Printf("✅ Successfully decoded!\n")
-	bounds := img.Bounds()
-	fmt.Printf("   Size: %dx%d\n", bounds.Dx(), bounds.Dy())
-
-	// Check if blank
-	if image.IsNearlyBlank(img) {
-		fmt.Printf("⚠️  Warning: Image appears nearly blank (might be transparency issue)\n")
-	}
-
-	// Test resize
-	fmt.Printf("\n🔄 Testing resize to 32x32...\n")
-	resized := image.ResizeImage(img, 32)
-	fmt.Printf("✅ Resize successful: %dx%d\n", resized.Bounds().Dx(), resized.Bounds().Dy())
-
-	// Try encoding to PNG
-	fmt.Printf("\n💾 Testing PNG encoding...\n")
-	pngData, contentType := image.EncodeByFormat(resized, "png")
-	if len(pngData) > 0 {
-		fmt.Printf("✅ PNG encoding successful: %d bytes, type=%s\n", len(pngData), contentType)
-
-		// Optionally save output
-		outPath := *filePath + ".test.png"
-		if err := os.WriteFile(outPath, pngData, 0644); err == nil {
-			fmt.Printf("💾 Saved test output to: %s\n", outPath)
-		}
+	if natural == 0 {
+		fmt.Printf("✅ %s: a drawing for any size\n", path)
 	} else {
-		fmt.Printf("❌ PNG encoding failed\n")
+		fmt.Printf("✅ %s: the best picture for this size has %d pixels\n", path, natural)
 	}
-
-	fmt.Printf("\n✨ All tests passed!\n")
+	png, err := image.Encode(ctx, icon, image.PNG)
+	if err != nil {
+		return err
+	}
+	out := path + ".test.png"
+	if err := os.WriteFile(out, png, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("💾 %s: %dx%d, %d bytes\n", out, size, size, len(png))
+	return nil
 }

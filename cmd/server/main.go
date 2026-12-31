@@ -1,12 +1,20 @@
+// The server answers requests for the icons of websites.
 package main
 
 import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
+	"io"
+	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
+	"path"
+	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -15,6 +23,7 @@ import (
 	"faviconsvc/internal/cache"
 	"faviconsvc/internal/fetch"
 	"faviconsvc/internal/handler"
+	"faviconsvc/internal/icons"
 	"faviconsvc/pkg/logger"
 	"faviconsvc/pkg/metrics"
 	"faviconsvc/pkg/ratelimit"
@@ -23,227 +32,227 @@ import (
 // Version is set by the release build.
 var Version = "dev"
 
-var (
-	addrFlag        string
-	portFlag        int
+// options are the settings from the command line.
+type options struct {
+	addr            string
+	port            int
 	cacheDir        string
 	cacheTTL        time.Duration
+	memoryCache     int
 	browserMaxAge   time.Duration
-	cdnSMaxAge      time.Duration
-	useETag         bool
+	cdnMaxAge       time.Duration
+	etag            bool
 	janitorInterval time.Duration
 	maxCacheSize    int64
-	showHelp        bool
 	logLevel        string
-	// Rate limiting
-	rateLimit        int
-	rateLimitBurst   int
-	ipRateLimit      int
-	ipRateLimitBurst int
-)
+	limits          ratelimit.Config
+	trustedProxies  string
+	version         bool
+}
 
 func main() {
-	parseFlags()
-
-	if showHelp {
-		flag.Usage()
+	o, err := parse(os.Args[1:], os.Getenv, os.Stderr)
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		return
+	case err != nil:
+		os.Exit(2)
+	case o.version:
+		fmt.Println(Version)
 		return
 	}
-
-	// Initialize logger
-	initLogger()
-
-	// Initialize fetch client
-	fetch.InitHTTPClient()
-
-	// Setup cache
-	cacheManager := cache.New(cacheDir, cacheTTL)
-	if err := cacheManager.EnsureDirs(); err != nil {
-		logger.Error("Failed to create cache directories: %v", err)
-		os.Exit(1)
+	logger.SetLevel(logger.ParseLevel(o.logLevel))
+	if limit := memoryLimit("/"); limit > 0 && os.Getenv("GOMEMLIMIT") == "" {
+		// Otherwise the server could be stopped because of garbage. The rest is
+		// for the program itself.
+		debug.SetMemoryLimit(limit / 5 * 4)
 	}
 
-	// Resolve effective cache headers
-	effectiveBrowserMaxAge := browserMaxAge
-	if effectiveBrowserMaxAge <= 0 {
-		effectiveBrowserMaxAge = cacheTTL
-	}
-	effectiveCDNSMaxAge := cdnSMaxAge
-	if effectiveCDNSMaxAge <= 0 {
-		effectiveCDNSMaxAge = effectiveBrowserMaxAge
-	}
-
-	// Setup rate limiter
-	var rateLimiter *ratelimit.Limiter
-	if rateLimit > 0 || ipRateLimit > 0 {
-		// Set default burst values
-		if rateLimitBurst == 0 && rateLimit > 0 {
-			rateLimitBurst = rateLimit * 2
-		}
-		if ipRateLimitBurst == 0 && ipRateLimit > 0 {
-			ipRateLimitBurst = ipRateLimit * 2
-		}
-
-		rateLimiter = ratelimit.NewLimiter(rateLimit, rateLimitBurst, ipRateLimit, ipRateLimitBurst)
-
-		// Log rate limiting configuration
-		if rateLimit > 0 && ipRateLimit > 0 {
-			logger.Info("Rate limiting enabled: global=%d/s (burst=%d), ip=%d/s (burst=%d)",
-				rateLimit, rateLimitBurst, ipRateLimit, ipRateLimitBurst)
-		} else if rateLimit > 0 {
-			logger.Info("Rate limiting enabled: global=%d/s (burst=%d), ip=unlimited",
-				rateLimit, rateLimitBurst)
-		} else {
-			logger.Info("Rate limiting enabled: global=unlimited, ip=%d/s (burst=%d)",
-				ipRateLimit, ipRateLimitBurst)
-		}
-	} else {
-		logger.Info("Rate limiting disabled (unlimited requests)")
-	}
-
-	// Setup HTTP handler
-	handlerCfg := handler.NewConfig(
-		cacheManager,
-		effectiveBrowserMaxAge,
-		effectiveCDNSMaxAge,
-		useETag,
-	)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/favicons", handler.FaviconHandler(handlerCfg))
-	mux.HandleFunc("/health", healthHandler)
-	mux.HandleFunc("/metrics", metrics.Get().Handler())
-
-	addr := resolveListenAddr()
-
-	// Build middleware chain: rate limit -> metrics -> logging
-	var finalHandler http.Handler = mux
-	if rateLimiter != nil {
-		finalHandler = ratelimit.Middleware(rateLimiter)(finalHandler)
-	}
-	finalHandler = metrics.Middleware(finalHandler)
-	finalHandler = logMiddleware(finalHandler)
-
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           finalHandler,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	// Start server
-	go func() {
-		printAddr := addr
-		if strings.HasPrefix(addr, ":") {
-			printAddr = "localhost" + addr
-		}
-		logger.Info("Starting favicon service %s on http://%s", Version, printAddr)
-		logger.Info("Cache directory: %s (TTL: %v)", cacheDir, cacheTTL)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("Server error: %v", err)
-			os.Exit(1)
-		}
-	}()
-
-	// Start janitor if enabled
-	var janCtx context.Context
-	var janCancel context.CancelFunc
-	if janitorInterval > 0 {
-		janCtx, janCancel = context.WithCancel(context.Background())
-		go cache.RunJanitor(janCtx, janitorInterval, cacheDir, cacheTTL, maxCacheSize)
-	}
-
-	// Wait for shutdown signal
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	<-ctx.Done()
+	if err := run(ctx, o); err != nil {
+		logger.Error("%v", err)
+		os.Exit(1)
+	}
+}
 
-	logger.Info("Shutting down gracefully...")
-
-	if janCancel != nil {
-		janCancel()
+// parse reads the command line. Messages about mistakes go to output.
+func parse(args []string, env func(string) string, output io.Writer) (*options, error) {
+	o := &options{}
+	f := flag.NewFlagSet("favicon-server", flag.ContinueOnError)
+	f.SetOutput(output)
+	f.StringVar(&o.addr, "addr", "", "listen address, e.g. ':9090' or '0.0.0.0:9090'")
+	f.IntVar(&o.port, "port", 0, "port number (alternative to -addr, also in the variable PORT; default 9090)")
+	f.StringVar(&o.cacheDir, "cache-dir", orElse(env("CACHE_DIR"), "./cache"), "directory for the disk cache (also in the variable CACHE_DIR)")
+	f.DurationVar(&o.cacheTTL, "cache-ttl", 24*time.Hour, "time after which a website is asked whether its icon has changed")
+	f.IntVar(&o.memoryCache, "memory-cache-bytes", 8<<20, "size of the memory cache for icons (0=disabled)")
+	f.DurationVar(&o.browserMaxAge, "browser-max-age", 0, "Cache-Control: max-age (default=cache-ttl)")
+	f.DurationVar(&o.cdnMaxAge, "cdn-smax-age", 0, "Cache-Control: s-maxage (default=browser-max-age)")
+	f.BoolVar(&o.etag, "etag", true, "enable ETag/If-None-Match")
+	f.DurationVar(&o.janitorInterval, "janitor-interval", 30*time.Minute, "how often to remove unused files from the cache (0=never)")
+	f.Int64Var(&o.maxCacheSize, "max-cache-size-bytes", 0, "size of the disk cache (0=unlimited)")
+	f.StringVar(&o.logLevel, "log-level", "info", "log level (debug, info, warn, error)")
+	f.IntVar(&o.limits.Rate, "rate-limit", 0, "requests per second, all visitors together (0=unlimited)")
+	f.IntVar(&o.limits.Burst, "rate-limit-burst", 0, "how many of them may come at once (0=auto: rate*2)")
+	f.IntVar(&o.limits.IPRate, "ip-rate-limit", 0, "requests per second for each IP address (0=unlimited)")
+	f.IntVar(&o.limits.IPBurst, "ip-rate-limit-burst", 0, "how many of them may come at once (0=auto: rate*2)")
+	f.StringVar(&o.trustedProxies, "trusted-proxies", "private", "proxies whose X-Forwarded-For is believed: 'private' for this machine and private networks, 'none', or addresses and networks such as '10.0.0.0/8,203.0.113.7'")
+	f.BoolVar(&o.version, "version", false, "show the version and exit")
+	if err := f.Parse(args); err != nil {
+		return nil, err
 	}
 
-	if rateLimiter != nil {
-		rateLimiter.Stop()
+	var err error
+	switch {
+	case f.NArg() > 0:
+		err = fmt.Errorf("unexpected argument %q", f.Arg(0))
+	case o.trustedProxies != "private":
+		o.limits.TrustedProxies, err = parseProxies(o.trustedProxies)
+	}
+	if err != nil {
+		fmt.Fprintln(output, err)
+		return nil, err
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if o.addr == "" {
+		o.addr = ":" + orElse(env("PORT"), "9090")
+		if o.port != 0 {
+			o.addr = ":" + strconv.Itoa(o.port)
+		}
+	}
+	if o.browserMaxAge <= 0 {
+		o.browserMaxAge = o.cacheTTL
+	}
+	if o.cdnMaxAge <= 0 {
+		o.cdnMaxAge = o.browserMaxAge
+	}
+	return o, nil
+}
+
+func parseProxies(list string) ([]netip.Prefix, error) {
+	proxies, err := ratelimit.ParseProxies(list)
+	if err != nil {
+		return nil, fmt.Errorf("-trusted-proxies: %w", err)
+	}
+	return proxies, nil
+}
+
+func orElse(value, otherwise string) string {
+	if value == "" {
+		return otherwise
+	}
+	return value
+}
+
+// memoryLimit returns the memory that the server may use according to the
+// control groups of Linux, which Docker, Kubernetes and systemd set. Without a
+// limit it returns 0. Root is the directory where proc and sys are.
+func memoryLimit(root string) (limit int64) {
+	read := func(file string) {
+		content, err := os.ReadFile(filepath.Join(root, file))
+		if err != nil {
+			return
+		}
+		// Without a limit this is the word max or a huge number.
+		n, err := strconv.ParseInt(strings.TrimSpace(string(content)), 10, 64)
+		if err == nil && n < 1<<50 && (limit == 0 || n < limit) {
+			limit = n
+		}
+	}
+	groups, _ := os.ReadFile(filepath.Join(root, "proc/self/cgroup"))
+	for line := range strings.Lines(string(groups)) {
+		group, ok := strings.CutPrefix(strings.TrimSpace(line), "0::")
+		for ok {
+			group = path.Join("/", group)
+			read("sys/fs/cgroup" + group + "/memory.max")
+			ok = group != "/"
+			group = path.Dir(group) // the groups around it have limits, too
+		}
+	}
+	read("sys/fs/cgroup/memory/memory.limit_in_bytes") // the older version
+	return limit
+}
+
+// run serves icons until ctx ends.
+func run(ctx context.Context, o *options) error {
+	disk, err := cache.OpenDisk(o.cacheDir, 2*o.cacheTTL, o.maxCacheSize)
+	if err != nil {
+		return fmt.Errorf("cannot use the cache directory: %w", err)
+	}
+	if o.janitorInterval > 0 {
+		go disk.CleanEvery(ctx, o.janitorInterval)
+	}
+	web := fetch.New(fetch.Options{})
+	defer web.Close()
+	service := icons.New(icons.Config{TTL: o.cacheTTL, Memory: o.memoryCache, Disk: disk, Web: web})
+
+	server := &http.Server{
+		Addr:              o.addr,
+		Handler:           routes(o, service),
+		ErrorLog:          log.New(logger.Writer(logger.WARN), "", 0),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       2 * time.Minute, // longer than proxies keep them
+		MaxHeaderBytes:    32 << 10,
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.ListenAndServe() }()
+
+	shown := o.addr
+	if strings.HasPrefix(shown, ":") {
+		shown = "localhost" + shown
+	}
+	logger.Info("Favicon service %s on http://%s", Version, shown)
+	logger.Info("Cache: %s, websites are checked every %v", o.cacheDir, o.cacheTTL)
+	if l := o.limits; l.Rate > 0 || l.IPRate > 0 {
+		logger.Info("Limits per second: %d requests in total, %d for each IP address (0=unlimited)", l.Rate, l.IPRate)
+	}
+
+	select {
+	case err := <-stopped:
+		return err
+	case <-ctx.Done():
+	}
+	logger.Info("Shutting down")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
-
-	logger.Info("Server stopped")
-}
-
-func parseFlags() {
-	flag.StringVar(&addrFlag, "addr", "", "listen address, e.g. ':9090' or '0.0.0.0:9090'")
-	flag.IntVar(&portFlag, "port", 0, "port number (alternative to -addr)")
-	flag.StringVar(&cacheDir, "cache-dir", "./cache", "directory for disk cache")
-	flag.DurationVar(&cacheTTL, "cache-ttl", 24*time.Hour, "TTL for disk cache entries")
-	flag.DurationVar(&browserMaxAge, "browser-max-age", 0, "Cache-Control: max-age (default=cache-ttl)")
-	flag.DurationVar(&cdnSMaxAge, "cdn-smax-age", 0, "Cache-Control: s-maxage (default=browser-max-age)")
-	flag.BoolVar(&useETag, "etag", true, "Enable ETag/If-None-Match")
-	flag.DurationVar(&janitorInterval, "janitor-interval", 30*time.Minute, "Purge expired cache (0=disabled)")
-	flag.Int64Var(&maxCacheSize, "max-cache-size-bytes", 0, "Max cache size in bytes (0=unlimited)")
-	flag.StringVar(&logLevel, "log-level", "info", "Log level (debug, info, warn, error)")
-	flag.IntVar(&rateLimit, "rate-limit", 0, "Global requests/second (0=unlimited)")
-	flag.IntVar(&rateLimitBurst, "rate-limit-burst", 0, "Global burst capacity (0=auto: rate*2)")
-	flag.IntVar(&ipRateLimit, "ip-rate-limit", 0, "Requests/second per IP (0=unlimited)")
-	flag.IntVar(&ipRateLimitBurst, "ip-rate-limit-burst", 0, "Per-IP burst capacity (0=auto: rate*2)")
-	flag.BoolVar(&showHelp, "help", false, "Show help and exit")
-	flag.Parse()
-}
-
-func initLogger() {
-	var level logger.Level
-	switch strings.ToLower(logLevel) {
-	case "debug":
-		level = logger.DEBUG
-	case "warn":
-		level = logger.WARN
-	case "error":
-		level = logger.ERROR
-	default:
-		level = logger.INFO
+	if server.Shutdown(ctx) != nil {
+		_ = server.Close() // some visitors are still waiting for a website
 	}
-	logger.SetLevel(level)
-	logger.Init()
+	return nil
 }
 
-func resolveListenAddr() string {
-	if addrFlag != "" {
-		return addrFlag
-	}
-	if portFlag != 0 {
-		return ":" + strconv.Itoa(portFlag)
-	}
-	if p := os.Getenv("PORT"); p != "" {
-		return ":" + p
-	}
-	return ":9090"
-}
-
-func healthHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"status":"ok"}`))
-}
-
-func logMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		rw := &statusRecorder{ResponseWriter: w, status: 200}
-		next.ServeHTTP(rw, r)
-		duration := time.Since(start)
-		logger.Info("%s %s %d %v", r.Method, r.URL.String(), rw.status, duration)
+// routes returns the handler for all requests.
+func routes(o *options, service *icons.Service) http.Handler {
+	favicons := handler.New(handler.Config{
+		Icons:         service,
+		BrowserMaxAge: o.browserMaxAge,
+		CDNMaxAge:     o.cdnMaxAge,
+		ETag:          o.etag,
 	})
+	mux := http.NewServeMux()
+	mux.Handle("/favicons", metrics.Track("/favicons", ratelimit.New(o.limits).Middleware(favicons)))
+	mux.Handle("/health", metrics.Track("/health", http.HandlerFunc(health)))
+	mux.Handle("/metrics", metrics.Track("/metrics", metrics.Handler(Version)))
+	mux.Handle("/", metrics.Track("other", http.NotFoundHandler()))
+	return logRequests(mux)
 }
 
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
+func health(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"status":"ok"}`)
 }
 
-func (w *statusRecorder) WriteHeader(statusCode int) {
-	w.status = statusCode
-	w.ResponseWriter.WriteHeader(statusCode)
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !logger.Enabled(logger.INFO) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		rec := metrics.Record(w)
+		next.ServeHTTP(rec, r)
+		logger.Info("%s %s %d %v", r.Method, r.RequestURI, rec.Status, time.Since(start))
+	})
 }

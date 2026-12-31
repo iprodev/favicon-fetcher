@@ -1,237 +1,235 @@
-// Package ratelimit provides request rate limiting using the token bucket algorithm.
-// It supports both global rate limiting and per-IP rate limiting.
+// Package ratelimit limits how many requests are answered, for each visitor and
+// for all of them together. It uses token buckets: a bucket holds burst
+// requests and is refilled at a steady rate.
 package ratelimit
 
 import (
-	"net"
+	"fmt"
+	"math"
 	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"faviconsvc/pkg/metrics"
 )
 
-// Limiter provides rate limiting functionality using token bucket algorithm.
+// Config sets the limits. A rate of 0 means no limit.
+type Config struct {
+	Rate    int // requests per second, all visitors together
+	Burst   int // 0 means twice the rate
+	IPRate  int // requests per second for each visitor
+	IPBurst int // 0 means twice the rate
+
+	// TrustedProxies lists the proxies in front of the server. Only they are
+	// believed about where a request comes from. If it is nil, proxies on this
+	// machine and on private networks are trusted.
+	TrustedProxies []netip.Prefix
+}
+
+// Limiter decides which requests are answered.
 type Limiter struct {
-	globalBucket  *TokenBucket
-	ipBuckets     sync.Map // IP address -> *TokenBucket
-	ipRate        int      // requests per second per IP
-	ipBurst       int      // burst capacity per IP
-	cleanupTicker *time.Ticker
-	stopCleanup   chan struct{}
+	proxies []netip.Prefix
+	now     func() time.Time
+
+	mu      sync.Mutex
+	all     *bucket
+	allSet  limit
+	visitor map[netip.Addr]*bucket
+	ipSet   limit
+	cleaned time.Time
 }
 
-// TokenBucket implements the token bucket algorithm for rate limiting.
-type TokenBucket struct {
-	rate       float64   // tokens per second
-	capacity   float64   // maximum tokens
-	tokens     float64   // current tokens
-	lastUpdate time.Time // last token update
-	mu         sync.Mutex
+type limit struct{ rate, burst float64 }
+
+type bucket struct {
+	tokens float64
+	filled time.Time
 }
 
-// NewLimiter creates a new rate limiter with the specified limits.
-// globalRate: global requests per second (0 = unlimited)
-// globalBurst: global burst capacity
-// ipRate: requests per second per IP (0 = unlimited)
-// ipBurst: burst capacity per IP
-// Returns nil if both rates are 0 (completely unlimited).
-func NewLimiter(globalRate, globalBurst, ipRate, ipBurst int) *Limiter {
-	// If both rates are 0, no limiting needed
-	if globalRate == 0 && ipRate == 0 {
+// New returns a limiter, or nil if there is nothing to limit.
+func New(c Config) *Limiter {
+	if c.Rate <= 0 && c.IPRate <= 0 {
 		return nil
 	}
-
-	l := &Limiter{
-		ipRate:      ipRate,
-		ipBurst:     ipBurst,
-		stopCleanup: make(chan struct{}),
+	l := &Limiter{now: time.Now, proxies: c.TrustedProxies}
+	if l.proxies == nil {
+		l.proxies = privateNetworks
 	}
-
-	if globalRate > 0 {
-		l.globalBucket = newTokenBucket(float64(globalRate), float64(globalBurst))
+	if c.Rate > 0 {
+		l.allSet = newLimit(c.Rate, c.Burst)
+		l.all = &bucket{l.allSet.burst, l.now()}
 	}
-
-	// Cleanup old IP buckets every 5 minutes
-	l.cleanupTicker = time.NewTicker(5 * time.Minute)
-	go l.cleanupLoop()
-
+	if c.IPRate > 0 {
+		l.ipSet = newLimit(c.IPRate, c.IPBurst)
+		l.visitor = map[netip.Addr]*bucket{}
+	}
 	return l
 }
 
-// Stop stops the cleanup goroutine.
-func (l *Limiter) Stop() {
-	close(l.stopCleanup)
-	l.cleanupTicker.Stop()
+func newLimit(rate, burst int) limit {
+	if burst <= 0 {
+		burst = 2 * rate
+	}
+	return limit{float64(rate), float64(burst)}
 }
 
-// Allow checks if a request from the given IP should be allowed.
-// Returns true if allowed, false if rate limited.
-func (l *Limiter) Allow(ip string) bool {
-	// Check global limit first
-	if l.globalBucket != nil && !l.globalBucket.allow() {
-		metrics.Get().IncError("rate_limit_global")
-		return false
-	}
+// privateNetworks are the addresses that a proxy next to the server has.
+var privateNetworks = mustParse("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "169.254.0.0/16", "fe80::/10")
 
-	// Check IP-specific limit
-	if l.ipRate > 0 {
-		bucket := l.getOrCreateIPBucket(ip)
-		if !bucket.allow() {
-			metrics.Get().IncError("rate_limit_ip")
-			return false
+func mustParse(list ...string) []netip.Prefix {
+	prefixes, err := ParseProxies(strings.Join(list, ","))
+	if err != nil {
+		panic(err)
+	}
+	return prefixes
+}
+
+// ParseProxies reads a list of addresses and networks, separated by commas. The
+// word none stands for an empty list.
+func ParseProxies(list string) ([]netip.Prefix, error) {
+	prefixes := []netip.Prefix{}
+	for s := range strings.SplitSeq(list, ",") {
+		if s = strings.TrimSpace(s); s == "" || s == "none" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not an address or a network", s)
+		}
+		prefixes = append(prefixes, p.Masked())
+	}
+	return prefixes, nil
+}
+
+// Allow reports whether a request of a visitor may be answered. If not, it says
+// how long to wait.
+func (l *Limiter) Allow(visitor netip.Addr) (ok bool, wait time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+
+	// A visitor who is over the limit must not use up what all share.
+	if l.visitor != nil {
+		l.clean(now)
+		if visitor.Is6() {
+			// One connection has a whole network of these.
+			visitor = netip.PrefixFrom(visitor.WithZone(""), 64).Masked().Addr()
+		}
+		b := l.visitor[visitor]
+		if b == nil {
+			b = &bucket{l.ipSet.burst, now}
+			l.visitor[visitor] = b
+		}
+		if wait := b.take(l.ipSet, now); wait > 0 {
+			metrics.LimitedByIP.Add(1)
+			return false, wait
 		}
 	}
-
-	return true
-}
-
-func (l *Limiter) getOrCreateIPBucket(ip string) *TokenBucket {
-	val, ok := l.ipBuckets.Load(ip)
-	if ok {
-		return val.(*TokenBucket)
+	if l.all != nil {
+		if wait := l.all.take(l.allSet, now); wait > 0 {
+			metrics.LimitedGlobally.Add(1)
+			return false, wait
+		}
 	}
-
-	bucket := newTokenBucket(float64(l.ipRate), float64(l.ipBurst))
-	actual, _ := l.ipBuckets.LoadOrStore(ip, bucket)
-	return actual.(*TokenBucket)
+	return true, 0
 }
 
-func (l *Limiter) cleanupLoop() {
-	for {
-		select {
-		case <-l.stopCleanup:
+// take takes one token. If there is none, it returns how long until there is.
+func (b *bucket) take(l limit, now time.Time) time.Duration {
+	b.tokens = min(l.burst, b.tokens+l.rate*max(now.Sub(b.filled).Seconds(), 0))
+	b.filled = now
+	if b.tokens < 1 {
+		return time.Duration((1 - b.tokens) / l.rate * float64(time.Second))
+	}
+	b.tokens--
+	return 0
+}
+
+// clean forgets visitors whose bucket is full again, because that is the same
+// as a new one. This keeps only visitors of the last few seconds in memory.
+func (l *Limiter) clean(now time.Time) {
+	full := time.Duration(l.ipSet.burst / l.ipSet.rate * float64(time.Second))
+	if now.Sub(l.cleaned) < max(full, time.Second) {
+		return
+	}
+	l.cleaned = now
+	for ip, b := range l.visitor {
+		if now.Sub(b.filled) >= full {
+			delete(l.visitor, ip)
+		}
+	}
+}
+
+// Middleware answers requests that are over the limit with 429.
+func (l *Limiter) Middleware(next http.Handler) http.Handler {
+	if l == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ok, wait := l.Allow(l.visitorOf(r))
+		if !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+			http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
 			return
-		case <-l.cleanupTicker.C:
-			l.cleanup()
 		}
-	}
-}
-
-func (l *Limiter) cleanup() {
-	// Remove IP buckets that haven't been used in 10 minutes
-	cutoff := time.Now().Add(-10 * time.Minute)
-	l.ipBuckets.Range(func(key, value interface{}) bool {
-		bucket := value.(*TokenBucket)
-		bucket.mu.Lock()
-		if bucket.lastUpdate.Before(cutoff) {
-			l.ipBuckets.Delete(key)
-		}
-		bucket.mu.Unlock()
-		return true
+		next.ServeHTTP(w, r)
 	})
 }
 
-func newTokenBucket(rate, capacity float64) *TokenBucket {
-	return &TokenBucket{
-		rate:       rate,
-		capacity:   capacity,
-		tokens:     capacity,
-		lastUpdate: time.Now(),
-	}
-}
-
-func (b *TokenBucket) allow() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	now := time.Now()
-	elapsed := now.Sub(b.lastUpdate).Seconds()
-	b.lastUpdate = now
-
-	// Add tokens based on elapsed time
-	b.tokens += elapsed * b.rate
-	if b.tokens > b.capacity {
-		b.tokens = b.capacity
-	}
-
-	// Check if we have at least 1 token
-	if b.tokens >= 1.0 {
-		b.tokens--
-		return true
-	}
-
-	return false
-}
-
-// Middleware returns an HTTP middleware that applies rate limiting.
-func Middleware(limiter *Limiter) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Extract IP address
-			ip := getClientIP(r)
-
-			// Check rate limit
-			if !limiter.Allow(ip) {
-				http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
-				return
-			}
-
-			next.ServeHTTP(w, r)
-		})
-	}
-}
-
-// getClientIP extracts the client IP from the request.
-// It checks X-Forwarded-For and X-Real-IP headers first,
-// then falls back to RemoteAddr.
-func getClientIP(r *http.Request) string {
-	// Check X-Forwarded-For header
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff != "" {
-		// Take the first IP in the list
-		if ip := parseIP(xff); ip != "" {
-			return ip
-		}
-	}
-
-	// Check X-Real-IP header
-	xri := r.Header.Get("X-Real-IP")
-	if xri != "" {
-		if ip := parseIP(xri); ip != "" {
-			return ip
-		}
-	}
-
-	// Fall back to RemoteAddr
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+// visitorOf returns the address that a request comes from.
+//
+// Anyone can send an X-Forwarded-For header, and a proxy adds the address it
+// sees at the end. So the list is read from the end, and only as far as it was
+// written by trusted proxies.
+func (l *Limiter) visitorOf(r *http.Request) netip.Addr {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		return netip.Addr{}
 	}
-	return ip
-}
-
-func parseIP(s string) string {
-	// Handle comma-separated list (X-Forwarded-For)
-	for idx := 0; idx < len(s); idx++ {
-		if s[idx] == ',' {
-			s = s[:idx]
-			break
+	addr := peer.Addr().Unmap()
+	if !l.trusted(addr) {
+		return addr
+	}
+	forwarded := r.Header.Values("X-Forwarded-For")
+	if len(forwarded) == 0 {
+		if real, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("X-Real-Ip"))); err == nil {
+			return real.Unmap()
+		}
+		return addr
+	}
+	for i := len(forwarded) - 1; i >= 0; i-- {
+		for list := forwarded[i]; list != ""; {
+			var last string
+			if comma := strings.LastIndexByte(list, ','); comma >= 0 {
+				list, last = list[:comma], list[comma+1:]
+			} else {
+				list, last = "", list
+			}
+			next, err := netip.ParseAddr(strings.TrimSpace(last))
+			if err != nil {
+				return addr
+			}
+			if addr = next.Unmap(); !l.trusted(addr) {
+				return addr
+			}
 		}
 	}
-
-	// Trim whitespace
-	s = trimSpace(s)
-
-	// Validate IP
-	if net.ParseIP(s) != nil {
-		return s
-	}
-
-	return ""
+	return addr
 }
 
-func trimSpace(s string) string {
-	start := 0
-	end := len(s)
-
-	for start < end && (s[start] == ' ' || s[start] == '\t') {
-		start++
+func (l *Limiter) trusted(addr netip.Addr) bool {
+	addr = addr.WithZone("")
+	for _, p := range l.proxies {
+		if p.Contains(addr) {
+			return true
+		}
 	}
-
-	for end > start && (s[end-1] == ' ' || s[end-1] == '\t') {
-		end--
-	}
-
-	return s[start:end]
+	return false
 }
