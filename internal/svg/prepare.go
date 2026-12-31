@@ -81,7 +81,15 @@ func isName(b []byte) bool {
 func prepare(file []byte) ([]byte, bool) {
 	file = bytes.TrimLeft(bytes.TrimPrefix(file, []byte("\ufeff")), " \t\r\n")
 	file = bytes.ToValidUTF8(file, []byte("?"))
+	if root(file) < 0 {
+		return nil, false
+	}
 	file = declareNamespaces(file)
+	if bytes.Contains(file, []byte("var(")) {
+		if file = replaceVariables(file); len(file) > maxFile {
+			return nil, false
+		}
+	}
 	if bytes.Contains(file, []byte("color(")) {
 		file = plainColors(file)
 	}
@@ -114,6 +122,40 @@ func declareNamespaces(file []byte) []byte {
 		name = start + len(tag)
 	}
 	return bytes.Join([][]byte{file[:name], []byte(add), file[name:]}, nil)
+}
+
+var (
+	variable    = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(--[\w-]+)\s*:\s*([^;{}<>"'&]+)`) })
+	variableUse = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`var\(\s*(--[\w-]+)\s*(?:,((?:[^()]|\([^()]*\))*))?\)`)
+	})
+	darkMediaRule = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`@media[^{}]*dark[^{}]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}`)
+	})
+)
+
+// replaceVariables puts the values of CSS variables in their places. Icons that
+// look different on light and on dark pages often use them, and the engine
+// would draw everything black.
+func replaceVariables(file []byte) []byte {
+	values := map[string][]byte{}
+	for _, m := range variable().FindAllSubmatch(darkMediaRule().ReplaceAll(file, nil), -1) {
+		// Later values are for other themes. Long ones are not colors.
+		if name := string(m[1]); values[name] == nil && len(m[2]) < 200 {
+			values[name] = m[2]
+		}
+	}
+	// A value can have variables, too.
+	for i := 0; i < 5 && len(file) <= maxFile && bytes.Contains(file, []byte("var(")); i++ {
+		file = variableUse().ReplaceAllFunc(file, func(use []byte) []byte {
+			m := variableUse().FindSubmatch(use)
+			if value, ok := values[string(m[1])]; ok {
+				return value
+			}
+			return m[2]
+		})
+	}
+	return file
 }
 
 var colorFunction = sync.OnceValue(func() *regexp.Regexp {
