@@ -18,4 +18,5 @@ require (
 	github.com/sergeymakinen/go-bmp v1.0.0 // indirect
 	github.com/tetratelabs/wazero v1.12.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 )

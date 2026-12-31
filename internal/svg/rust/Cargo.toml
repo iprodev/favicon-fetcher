@@ -1,0 +1,20 @@
+# The SVG engine: resvg, compiled to WebAssembly and then translated to Go
+# source (../engine) by ./build.sh. Nothing here is needed to build the server.
+[package]
+name = "svgengine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+resvg = { version = "=0.51.0", default-features = false, features = ["raster-images"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
