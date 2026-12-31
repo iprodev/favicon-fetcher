@@ -160,6 +160,7 @@ func TestRank(t *testing.T) {
 	}{
 		{"the size itself", full, 32, "32.png x.ico 192.png 180.png 512.png 16.png"},
 		{"the next larger one", full, 33, "x.ico 192.png 180.png 512.png 32.png 16.png"},
+		{"unknown before home screen", full, 64, "x.ico 192.png 180.png 512.png 32.png 16.png"},
 		{"small", full, 16, "16.png 32.png x.ico 192.png 180.png 512.png"},
 		{"large", full, 256, "512.png 192.png 180.png x.ico 32.png 16.png"},
 		{"a drawing first", append([]Icon{{URL: "a.svg", Vector: true}}, full...), 32, "a.svg 32.png x.ico 192.png 180.png 512.png 16.png"},

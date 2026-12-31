@@ -3,6 +3,7 @@ package icons
 import (
 	"context"
 	"net/url"
+	"regexp"
 	"slices"
 	"time"
 
@@ -56,6 +57,12 @@ func (v *visit) search(address *url.URL) {
 	if p == nil || !p.Reached && len(p.Icons) == 0 {
 		return
 	}
+	if signIn.MatchString(p.URL) && origin(p.URL).Host != address.Host {
+		// The page belongs to another service, such as accounts.google.com.
+		if v.try(favicon(p.Address), time.Time{}); v.best != nil {
+			return
+		}
+	}
 	v.pageIcons(p)
 	if len(p.Icons) == 0 && address.RequestURI() != "/" {
 		if front := v.open(origin(p.Address)); front != nil {
@@ -65,6 +72,9 @@ func (v *visit) search(address *url.URL) {
 	v.try(favicon(p.URL), time.Time{})
 	v.try(favicon(p.Address), time.Time{})
 }
+
+// signIn matches the addresses of pages where one has to sign in.
+var signIn = regexp.MustCompile(`^https?://((accounts?|login|signin|auth|sso|idp?)\.|[^?]*/(?i:log-?in|sign-?in|auth|oauth2?|sso)([/?.;]|$))`)
 
 // origin returns the front page of the website that a page belongs to.
 func origin(address string) *url.URL {
