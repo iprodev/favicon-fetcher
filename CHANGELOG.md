@@ -40,7 +40,8 @@ Compared to 1.0.5, with 400 websites on two cores: 40,000 instead of 800 stored 
 - Stored icons were not served without DNS
 - When the first visitor who waited for an icon left, all others got the default icon
 - `/favicon.ico` files that are PNG or SVG, SVG files with a query, without extension or with a comment at the start
-- Icons of websites that redirect to another address
+- Icons of websites that redirect to another address, or to a page for signing in
+- SVG files with CSS variables or Display P3 colors were drawn black
 - Subdomains got the icon of the main domain if that was larger, and websites on `co.uk`, `github.io` and the like that of the whole domain
 - Connections to websites were never closed
 - `/health` was rate limited

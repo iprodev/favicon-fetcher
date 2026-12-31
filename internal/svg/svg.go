@@ -40,6 +40,12 @@ var (
 // Render draws the file on a transparent square with sides of size pixels. The
 // drawing is centered and keeps its shape.
 func Render(ctx context.Context, file []byte, size int) (img *image.RGBA, err error) {
+	defer func() {
+		// The engine panics when a file breaks one of its limits.
+		if p := recover(); p != nil {
+			img, err = nil, fmt.Errorf("%w: %v", ErrInvalid, p)
+		}
+	}()
 	if len(file) > maxFile || !Is(file) {
 		return nil, ErrInvalid
 	}
@@ -62,14 +68,7 @@ func Render(ctx context.Context, file []byte, size int) (img *image.RGBA, err er
 		m = engine.New()
 	}
 	stop := m.InterruptOn(ctx)
-	defer func() {
-		// The engine panics when a file breaks one of its limits. It is then
-		// in an unknown state, so it does not go back to idle.
-		if p := recover(); p != nil {
-			stop()
-			img, err = nil, fmt.Errorf("%w: %v", ErrInvalid, p)
-		}
-	}()
+	defer stop()
 
 	memory := m.Xmemory().Slice()
 	in := m.Xalloc(int32(len(file)))
@@ -81,6 +80,7 @@ func Render(ctx context.Context, file []byte, size int) (img *image.RGBA, err er
 		img = image.NewRGBA(image.Rect(0, 0, size, size))
 		copy(img.Pix, (*memory)[uint32(out):])
 	}
+	// After a panic the engine is in an unknown state and does not get here.
 	if stop() && len(*memory) <= maxIdleMemory {
 		idle.Put(m)
 	}

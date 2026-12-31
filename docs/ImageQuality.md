@@ -29,6 +29,7 @@ SVG files are drawn by [resvg](https://github.com/linebender/resvg) in the reque
 - Pictures inside the file are drawn. References to other files are ignored
 - Text is drawn with the Go fonts (Latin, Greek and Cyrillic). If a file has other text, such as emoji, the next icon of the website is used
 - `currentColor` is a dark gray
+- CSS variables work, with the values for light pages. Rules for dark pages are left out
 - Display P3 colors, which design tools like to use, are converted to sRGB
 
 ## Output

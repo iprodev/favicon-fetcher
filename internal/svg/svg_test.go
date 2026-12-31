@@ -70,6 +70,13 @@ func TestRender(t *testing.T) {
 		{"currentColor with a color of its own", wrapped(`color="red"`, square(`fill="currentColor"`)), red},
 		{"display-p3 color from Figma", wrapped("", square(`style="fill:#863bff;fill:color(display-p3 .5252 .23 1);fill-opacity:1"`)), color.RGBA{145, 53, 255, 255}},
 		{"srgb color function", wrapped("", square(`fill="color(srgb 100% 0 0)"`)), red},
+		{"variable", wrapped("", `<style>:root{--a:red;--b:blue}@media (prefers-color-scheme: dark){:root{--a:blue;--b:red}}</style>`+square(`fill="var(--a)"`)), red},
+		{"variable for dark pages first", wrapped("", `<style>@media (prefers-color-scheme: dark) { :root { --a: blue } .x { fill: blue } } :root { --a: red }</style>`+square(`fill="var(--a)"`)), red},
+		{"variable in a rule", wrapped("", `<style>:root{ --main-color : #f00 }rect{fill:var( --main-color )}</style>`+square("")), red},
+		{"variable in a style", wrapped(`style="--a:red"`, square(`style="fill:var(--a)"`)), red},
+		{"variable with another one inside", wrapped("", `<style>:root{--a:var(--b);--b:red}</style>`+square(`fill="var(--a)"`)), red},
+		{"variable that is not set", wrapped("", square(`fill="var(--a, rgb(255, 0, 0))"`)), red},
+		{"variable that is not set, twice", wrapped("", square(`fill="var(--a, var(--b, red))"`)), red},
 		{"dark mode rule is not used", wrapped("", `<style>rect{fill:red}@media (prefers-color-scheme:dark){rect{fill:#fff}}</style>`+square("")), red},
 	}
 	for _, tt := range tests {
@@ -221,6 +228,9 @@ func hostile() map[string]string {
 	}
 	files["ten to the power of twelve copies"] = use.String() + `</defs><use xlink:href="#a12"/></svg>`
 
+	files["variables that grow"] = head + `<style>:root{--a:` + strings.Repeat("var(--b)", 20) + `;--b:` + strings.Repeat("var(--a)", 20) + `}</style>` + strings.Repeat(`<g fill="var(--a)"/>`, 40000) + `</svg>`
+	files["many variables"] = head + `<style>` + strings.Repeat("--a:var(--a);@media dark{", 38000) + `</style></svg>`
+
 	files["100000 nested groups"] = head + strings.Repeat("<g>", 100000) + strings.Repeat("</g>", 100000) + `</svg>`
 	files["100000 open groups"] = head + strings.Repeat("<g>", 100000)
 	files["nested svg"] = strings.Repeat(head, 5000) + strings.Repeat("</svg>", 5000)
@@ -302,6 +312,8 @@ func FuzzPrepare(f *testing.F) {
 		`<svg><style>text{fill:red}</style><text x="5%" y="1em" dx="1 2" style="font:bold 2em x">a<tspan x="3">b</tspan>&amp;</text></svg>`,
 		`<svg fill="color(display-p3 1 .5 20% / 50%)"/>`,
 		"\ufeff<!DOCTYPE svg [<!ENTITY a \"b\">]><svg:svg/>",
+		"<\xff\x00oCTYP\xe8\x03\x0000\x00:svg ", // no drawing any more after the text is repaired
+		`<svg><style>:root{--a:red}@media dark{x{--a:blue}}</style><path fill="var(--a, var(--b, rgb(1,2,3)))"/></svg>`,
 	} {
 		f.Add([]byte(s))
 	}
