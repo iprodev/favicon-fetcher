@@ -1,0 +1,18 @@
+name: Try real websites
+on:
+  push:
+    branches: [try-real-sites]
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go build -o new ./cmd/server
+      - run: curl -fsSL -o old https://github.com/iprodev/favicon-fetcher/releases/download/v1.0.5/favicon-server-linux-amd64 && chmod +x old
+      - run: pip install pillow
+      - run: python3 try.py
