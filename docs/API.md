@@ -103,7 +103,9 @@ Returns metrics in the text format of Prometheus. It is never rate limited, so d
 3. `/favicon.ico`, if there is nothing yet or only something smaller than requested
 4. The same for the main domain, if a subdomain has no icon at all: `example.com` for `app.example.com`. Names that many share, such as `github.io` and `co.uk`, do not count
 
-If a website does not answer over HTTPS, HTTP is tried, and the other way round.
+If a website cannot be reached over HTTPS, HTTP is tried, and the other way round.
+
+If a page leads to another server for signing in, such as `accounts.google.com` for `docs.google.com`, the `/favicon.ico` of the requested server comes first.
 
 A file that is broken, blank or in fact a web page is skipped. Text in SVG files is drawn with the Go fonts, which have Latin, Greek and Cyrillic letters. A file with other text, such as emoji, is skipped too, so that the next icon is used.
 

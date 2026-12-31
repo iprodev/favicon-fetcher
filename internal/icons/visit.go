@@ -74,7 +74,7 @@ func (v *visit) search(address *url.URL) {
 }
 
 // signIn matches the addresses of pages where one has to sign in.
-var signIn = regexp.MustCompile(`^https?://((accounts?|login|signin|auth|sso|idp?)\.|[^?]*/(?i:log-?in|sign-?in|auth|oauth2?|sso)([/?.;]|$))`)
+var signIn = regexp.MustCompile(`^https?://((accounts?|login|passport|signin|auth|sso|idp?)\.|[^?]*/(?i:log-?in|sign-?in|auth|oauth2?|sso)([/?.;]|$))`)
 
 // origin returns the front page of the website that a page belongs to.
 func origin(address string) *url.URL {
