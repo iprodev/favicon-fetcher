@@ -1,375 +1,280 @@
+// Package discovery finds out which icons a web page has.
 package discovery
 
 import (
-	"context"
+	"bytes"
+	"cmp"
+	"encoding/base64"
+	"errors"
 	"io"
-	"mime"
-	"net/http"
 	"net/url"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
-	"faviconsvc/internal/fetch"
-	"faviconsvc/internal/security"
-	"faviconsvc/pkg/logger"
-
 	"golang.org/x/net/html"
+	"golang.org/x/net/publicsuffix"
+
+	"faviconsvc/internal/security"
 )
 
-type IconCandidate struct {
-	URL        string
-	Type       string
-	Sizes      []int
-	SizeScore  int
-	FormatRank int
-	RelRank    int
+const (
+	// maxIcons is how many icons of a page are looked at. Pages that offer
+	// every size there is have about 20.
+	maxIcons = 32
+	// maxInline is how many of them may be part of the page itself, and
+	// maxInlineSize how long those may be.
+	maxInline     = 3
+	maxInlineSize = 128 << 10
+)
+
+// Icon is an icon that a page says it has.
+type Icon struct {
+	// URL is the address, or a data: URL with the icon itself.
+	URL string `json:"url"`
+	// Size is the longest side that the page states, or 0.
+	Size int `json:"size,omitempty"`
+	// Vector means that it is a drawing, which looks good in any size.
+	Vector bool `json:"vector,omitempty"`
+	// Touch means that it is for the home screen of a phone. These often have
+	// a background and wide margins.
+	Touch bool `json:"touch,omitempty"`
+	// Dark means that it is for dark pages only.
+	Dark bool `json:"dark,omitempty"`
 }
 
-func DiscoverFromPageThenRoot(ctx context.Context, pageURL *url.URL, targetSize int) []IconCandidate {
-	cands := collectPageIcons(ctx, pageURL, targetSize)
-
-	// If no icons found from page, try root of current domain
-	if len(cands) == 0 && pageURL.Path != "/" && pageURL.Path != "" {
-		rootURL := &url.URL{Scheme: pageURL.Scheme, Host: pageURL.Host, Path: "/"}
-		cands = collectPageIcons(ctx, rootURL, targetSize)
-	}
-
-	// Add fallback root paths for current domain
-	rootHTTPS := "https://" + pageURL.Host + "/favicon.ico"
-	rootHTTP := "http://" + pageURL.Host + "/favicon.ico"
-
-	if pageURL.Scheme == "https" {
-		cands = append(cands, IconCandidate{URL: rootHTTPS, RelRank: 3})
-		cands = append(cands, IconCandidate{URL: rootHTTP, RelRank: 3})
-	} else {
-		cands = append(cands, IconCandidate{URL: rootHTTP, RelRank: 3})
-		cands = append(cands, IconCandidate{URL: rootHTTPS, RelRank: 3})
-	}
-
-	// Fallback to parent domain (e.g., app.docker.com -> docker.com)
-	parentHost := getParentDomain(pageURL.Host)
-	if parentHost != "" && parentHost != pageURL.Host {
-		parentURL := &url.URL{Scheme: pageURL.Scheme, Host: parentHost, Path: "/"}
-		parentCands := collectPageIcons(ctx, parentURL, targetSize)
-		for i := range parentCands {
-			parentCands[i].RelRank += 10 // Lower priority than current domain
+// Parse returns the icons in the head of an HTML page, in the order of the page.
+// Base is the address that the page came from, after any redirects.
+//
+// It stops reading where the head ends, unless it has found nothing by then. If
+// the page breaks off, it returns what it has found with the error.
+func Parse(page io.Reader, base *url.URL) ([]Icon, error) {
+	var icons []Icon
+	inline, based := 0, false
+	z := html.NewTokenizer(page)
+	z.SetMaxBuf(1 << 20)
+	for {
+		switch z.Next() {
+		case html.ErrorToken:
+			err := z.Err()
+			if errors.Is(err, io.EOF) || errors.Is(err, html.ErrBufferExceeded) {
+				err = nil
+			}
+			return resolve(icons, base), err
+		case html.EndTagToken:
+			if name, _ := z.TagName(); string(name) == "head" && len(icons) > 0 {
+				return resolve(icons, base), nil
+			}
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, more := z.TagName()
+			switch string(name) {
+			case "body":
+				if len(icons) > 0 {
+					return resolve(icons, base), nil
+				}
+			case "base":
+				for more && !based {
+					var key, value []byte
+					key, value, more = z.TagAttr()
+					if string(key) == "href" {
+						if u, err := base.Parse(strings.TrimSpace(string(value))); err == nil {
+							base, based = u, true
+						}
+					}
+				}
+			case "link":
+				icon, ok := parseLink(z, more)
+				if !ok || len(icons) == maxIcons {
+					continue
+				}
+				if isInline(icon.URL) {
+					if inline++; inline > maxInline || len(icon.URL) > maxInlineSize {
+						continue
+					}
+				}
+				icons = append(icons, icon)
+			}
 		}
-		cands = append(cands, parentCands...)
-
-		// Add parent domain favicon.ico
-		cands = append(cands, IconCandidate{URL: "https://" + parentHost + "/favicon.ico", RelRank: 13})
-		cands = append(cands, IconCandidate{URL: "http://" + parentHost + "/favicon.ico", RelRank: 13})
 	}
+}
 
-	// Sort by priority
-	sort.SliceStable(cands, func(i, j int) bool {
-		if cands[i].RelRank != cands[j].RelRank {
-			return cands[i].RelRank < cands[j].RelRank
+// parseLink reads the attributes of a <link> element.
+func parseLink(z *html.Tokenizer, more bool) (icon Icon, ok bool) {
+	for more {
+		var key, value []byte
+		key, value, more = z.TagAttr()
+		switch string(key) {
+		case "rel":
+			for word := range strings.FieldsSeq(strings.ToLower(string(value))) {
+				switch word {
+				case "icon":
+					ok, icon.Touch = true, false
+				case "apple-touch-icon", "apple-touch-icon-precomposed":
+					icon.Touch = !ok
+					ok = true
+				}
+			}
+		case "href":
+			icon.URL = strings.TrimSpace(string(value))
+		case "sizes":
+			icon.Size = largest(string(value))
+		case "type":
+			icon.Vector = icon.Vector || strings.Contains(strings.ToLower(string(value)), "svg")
+		case "media":
+			icon.Dark = strings.Contains(strings.ReplaceAll(strings.ToLower(string(value)), " ", ""), "color-scheme:dark")
 		}
-		if cands[i].FormatRank != cands[j].FormatRank {
-			return cands[i].FormatRank < cands[j].FormatRank
-		}
-		return cands[i].SizeScore < cands[j].SizeScore
-	})
+	}
+	return icon, ok && icon.URL != ""
+}
 
-	// Deduplicate
-	uniq := make(map[string]struct{})
-	out := make([]IconCandidate, 0, len(cands))
-	for _, c := range cands {
-		k := CanonicalizeURLString(c.URL)
-		if _, ok := uniq[k]; ok {
+// largest reads sizes such as "16x16 32x32" and returns the longest side.
+func largest(sizes string) (side int) {
+	for size := range strings.FieldsSeq(strings.ToLower(sizes)) {
+		width, height, _ := strings.Cut(size, "x")
+		w, _ := strconv.Atoi(width)
+		h, _ := strconv.Atoi(height)
+		side = max(side, w, h)
+	}
+	return side
+}
+
+// resolve completes the addresses. It leaves out those that cannot be used, and
+// puts icons with the same address together.
+func resolve(icons []Icon, base *url.URL) []Icon {
+	found := icons[:0]
+	for _, icon := range icons {
+		if isInline(icon.URL) {
+			icon.Vector = icon.Vector || strings.HasPrefix(strings.ToLower(icon.URL[5:min(len(icon.URL), 20)]), "image/svg")
+		} else {
+			u, err := base.Parse(icon.URL)
+			if err != nil || !security.IsAllowedScheme(u) || u.Host == "" {
+				continue
+			}
+			u.Fragment, u.RawFragment = "", ""
+			icon.URL = u.String()
+			icon.Vector = icon.Vector || strings.EqualFold(extension(icon.URL), ".svg")
+		}
+		if i := slices.IndexFunc(found, func(other Icon) bool { return other.URL == icon.URL }); i >= 0 {
+			same := &found[i]
+			same.Size = max(same.Size, icon.Size)
+			same.Vector = same.Vector || icon.Vector
+			same.Touch = same.Touch && icon.Touch
+			same.Dark = same.Dark && icon.Dark
 			continue
 		}
-		uniq[k] = struct{}{}
-		c.URL = k
-		out = append(out, c)
+		found = append(found, icon)
 	}
-
-	logger.Debug("Discovered %d icon candidates for %s", len(out), pageURL.String())
-	return out
+	return found
 }
 
-func collectPageIcons(ctx context.Context, pageURL *url.URL, targetSize int) []IconCandidate {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL.String(), nil)
-	if err != nil {
-		logger.Warn("Failed to create request for %s: %v", pageURL.String(), err)
-		return nil
-	}
-	req.Header.Set("User-Agent", fetch.UABrowser)
-	req.Header.Set("Accept", "text/html,*/*;q=0.8")
-
-	resp, err := fetch.HTTPClient.Do(req)
-	if err != nil {
-		logger.Warn("Failed to fetch HTML for %s: %v", pageURL.String(), err)
-		return nil
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		logger.Warn("Got status %d for HTML fetch of %s", resp.StatusCode, pageURL.String())
-		return nil
-	}
-
-	lr := io.LimitReader(resp.Body, fetch.MaxHTMLBytes)
-	root, err := html.Parse(lr)
-	if err != nil {
-		logger.Warn("Failed to parse HTML for %s: %v", pageURL.String(), err)
-		return nil
-	}
-
-	var baseHref *url.URL
-	baseURL := pageURL
-	var out []IconCandidate
-
-	var f func(*html.Node)
-	f = func(n *html.Node) {
-		if n.Type == html.ElementNode && n.Data == "base" {
-			for _, a := range n.Attr {
-				if strings.EqualFold(a.Key, "href") {
-					if bu, err := url.Parse(strings.TrimSpace(a.Val)); err == nil {
-						baseHref = pageURL.ResolveReference(bu)
-					}
-				}
-			}
-		}
-
-		if n.Type == html.ElementNode && n.Data == "link" {
-			var rel, href, typ, sizesAttr string
-			for _, a := range n.Attr {
-				switch strings.ToLower(a.Key) {
-				case "rel":
-					rel = strings.ToLower(strings.TrimSpace(a.Val))
-				case "href":
-					href = strings.TrimSpace(a.Val)
-				case "type":
-					typ = strings.ToLower(strings.TrimSpace(a.Val))
-				case "sizes":
-					sizesAttr = strings.ToLower(strings.TrimSpace(a.Val))
-				}
-			}
-
-			if href != "" && rel != "" {
-				rtoks := strings.Fields(rel)
-				hasIcon := false
-				isApple := false
-				for _, t := range rtoks {
-					switch t {
-					case "icon":
-						hasIcon = true
-					case "apple-touch-icon", "apple-touch-icon-precomposed":
-						isApple = true
-					}
-				}
-				if strings.Contains(rel, "shortcut icon") {
-					hasIcon = true
-				}
-				if strings.Contains(rel, "apple-touch-icon") {
-					isApple = true
-				}
-
-				if hasIcon || isApple {
-					base := baseURL
-					if baseHref != nil {
-						base = baseHref
-					}
-					if ru, err := url.Parse(href); err == nil {
-						resolvedURL := base.ResolveReference(ru)
-						if !security.IsAllowedScheme(resolvedURL) {
-							goto NEXT
-						}
-						resolved := resolvedURL.String()
-						edgeSizes, any := parseSizes(sizesAttr)
-						score := computeSizeScore(edgeSizes, any, targetSize)
-						formatRank := formatPreference(typ, resolved)
-						relRank := 1
-						if isApple && !hasIcon {
-							relRank = 2
-						}
-						out = append(out, IconCandidate{
-							URL:        resolved,
-							Type:       typ,
-							Sizes:      edgeSizes,
-							SizeScore:  score,
-							FormatRank: formatRank,
-							RelRank:    relRank,
-						})
-					}
-				}
-			}
-		}
-	NEXT:
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			f(c)
-		}
-	}
-	f(root)
-
-	return out
+func isInline(address string) bool {
+	return len(address) >= 5 && strings.EqualFold(address[:5], "data:")
 }
 
-func parseSizes(attr string) (edges []int, any bool) {
-	if attr == "" {
+// Inline returns the icon itself if it is part of the page.
+func (i Icon) Inline() (file []byte, ok bool) {
+	if !isInline(i.URL) {
 		return nil, false
 	}
-	if attr == "any" {
-		return nil, true
+	kind, data, _ := strings.Cut(i.URL[5:], ",")
+	file = unescape(data)
+	if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(kind)), ";base64") {
+		return file, true
 	}
-	for _, p := range strings.Fields(attr) {
-		xy := strings.Split(p, "x")
-		if len(xy) == 2 {
-			if w, err := strconv.Atoi(xy[0]); err == nil {
-				edges = append(edges, w)
+	file = bytes.Map(func(r rune) rune {
+		if r <= ' ' || r == '=' {
+			return -1
+		}
+		return r
+	}, file)
+	n, _ := base64.RawStdEncoding.Decode(file, file)
+	return file[:n], true
+}
+
+// unescape decodes %20 and the like. Browsers leave a % alone that does not
+// belong to such a code, and pages rely on it.
+func unescape(s string) []byte {
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				b = append(b, byte(v))
+				i += 2
+				continue
 			}
 		}
-	}
-	return edges, false
-}
-
-func computeSizeScore(edges []int, any bool, target int) int {
-	if any || len(edges) == 0 {
-		return 10000
-	}
-	best := int(^uint(0) >> 1)
-	for _, e := range edges {
-		if d := abs(e - target); d < best {
-			best = d
-		}
-	}
-	return best
-}
-
-func formatPreference(typ, resolved string) int {
-	ext := strings.ToLower(path.Ext(resolved))
-	ct, _, _ := mime.ParseMediaType(typ)
-	if ct == "image/svg+xml" || ext == ".svg" {
-		return 2
-	}
-	if ct == "image/png" || ext == ".png" || ct == "image/x-icon" || ext == ".ico" || ct == "image/webp" || ext == ".webp" || ct == "image/avif" || ext == ".avif" {
-		return 0
-	}
-	return 1
-}
-
-// CanonicalizeURLString normalizes a URL string for consistent comparison.
-// It removes fragments, normalizes scheme and host, cleans paths, and sorts query parameters.
-func CanonicalizeURLString(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	u.Fragment = ""
-	u.Scheme = strings.ToLower(u.Scheme)
-	h := strings.ToLower(u.Hostname())
-	port := u.Port()
-	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
-		port = ""
-	}
-	if port != "" {
-		u.Host = h + ":" + port
-	} else {
-		u.Host = h
-	}
-	if u.Path == "" {
-		u.Path = "/"
-	}
-	u.Path = path.Clean(u.Path)
-	if u.RawQuery != "" {
-		q, _ := url.ParseQuery(u.RawQuery)
-		keys := make([]string, 0, len(q))
-		for k := range q {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		var parts []string
-		for _, k := range keys {
-			vals := q[k]
-			sort.Strings(vals)
-			for _, v := range vals {
-				parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v))
-			}
-		}
-		u.RawQuery = strings.Join(parts, "&")
-	}
-	return u.String()
-}
-
-func abs(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
-}
-
-// getParentDomain returns the parent domain (e.g., app.docker.com -> docker.com)
-// Returns empty string if no valid parent exists
-func getParentDomain(host string) string {
-	// Remove port if present
-	if idx := strings.LastIndex(host, ":"); idx != -1 {
-		host = host[:idx]
-	}
-
-	parts := strings.Split(host, ".")
-
-	// Need at least 3 parts (sub.domain.tld)
-	if len(parts) < 3 {
-		return ""
-	}
-
-	// Handle common TLDs like .co.uk, .com.br, etc.
-	if len(parts) >= 3 {
-		lastTwo := parts[len(parts)-2] + "." + parts[len(parts)-1]
-		if isCompoundTLD(lastTwo) && len(parts) >= 4 {
-			// e.g., app.example.co.uk -> example.co.uk
-			return strings.Join(parts[1:], ".")
-		}
-	}
-
-	// Normal case: app.docker.com -> docker.com
-	return strings.Join(parts[1:], ".")
-}
-
-// isCompoundTLD checks for common compound TLDs
-func isCompoundTLD(tld string) bool {
-	compoundTLDs := map[string]bool{
-		"co.uk": true, "co.jp": true, "co.kr": true, "co.nz": true,
-		"com.au": true, "com.br": true, "com.cn": true, "com.mx": true,
-		"org.uk": true, "net.au": true, "ac.uk": true, "gov.uk": true,
-	}
-	return compoundTLDs[tld]
-}
-
-func IsICO(contentType, srcURL string) bool {
-	ct, _, _ := mime.ParseMediaType(contentType)
-	if ct == "image/x-icon" || ct == "image/vnd.microsoft.icon" {
-		return true
-	}
-	return strings.HasSuffix(strings.ToLower(srcURL), ".ico")
-}
-
-func IsSVGContentType(contentType, srcURL string) bool {
-	ct, _, _ := mime.ParseMediaType(contentType)
-	if ct == "image/svg+xml" {
-		return true
-	}
-	return strings.EqualFold(path.Ext(srcURL), ".svg")
-}
-
-func LooksLikeHTML(b []byte, contentType string) bool {
-	if contentType != "" {
-		ct, _, _ := mime.ParseMediaType(contentType)
-		if strings.Contains(ct, "html") {
-			return true
-		}
-	}
-	s := strings.TrimSpace(strings.ToLower(string(peek512(b))))
-	return strings.HasPrefix(s, "<!doctype html") || strings.HasPrefix(s, "<html")
-}
-
-func peek512(b []byte) []byte {
-	if len(b) > 512 {
-		return b[:512]
+		b = append(b, s[i])
 	}
 	return b
+}
+
+// LikelySize returns the size that an icon probably has, as far as one can tell
+// without downloading it.
+func (i Icon) LikelySize() int {
+	switch {
+	case i.Size > 0:
+		return i.Size
+	case i.Touch:
+		return 180
+	case strings.EqualFold(extension(i.URL), ".ico"):
+		return 48
+	}
+	return 64
+}
+
+func extension(address string) string {
+	address, _, _ = strings.Cut(address, "?")
+	return path.Ext(address)
+}
+
+// Rank sorts icons so that the one to try first for a size comes first.
+//
+// A drawing is best. Then come icons that are large enough, the smallest first,
+// because that is the least to download and to scale. Then the others, the
+// largest first.
+func Rank(icons []Icon, size int) []Icon {
+	icons = slices.Clone(icons)
+	slices.Reverse(icons) // of two equal icons, browsers use the last one
+	slices.SortStableFunc(icons, func(a, b Icon) int {
+		return cmp.Or(cmp.Compare(a.tier(size), b.tier(size)), cmp.Compare(a.cost(size), b.cost(size)))
+	})
+	return icons
+}
+
+func (i Icon) tier(size int) int {
+	tier := 2
+	if i.Vector {
+		tier = 0
+	} else if i.LikelySize() >= size {
+		tier = 1
+	}
+	if i.Dark {
+		tier += 3
+	}
+	return tier
+}
+
+func (i Icon) cost(size int) int {
+	side := i.LikelySize()
+	switch {
+	case i.Vector:
+		return 0
+	case side < size:
+		return -side
+	case i.Touch:
+		return 2 * side // rather a normal icon, unless that is very large
+	}
+	return side
+}
+
+// Parent returns the main name of a website for a name below it, such as
+// docker.com for app.docker.com. It returns "" if there is none: names such as
+// co.uk and github.io belong to nobody in particular.
+func Parent(host string) string {
+	parent, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil || parent == host || "www."+parent == host {
+		return ""
+	}
+	return parent
 }

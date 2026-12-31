@@ -2,38 +2,46 @@ package image
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/png"
+	"sync"
+
+	"github.com/HugoSmits86/nativewebp"
 )
 
-func EncodeByFormat(img image.Image, format string) ([]byte, string) {
-	switch format {
-	case "avif":
-		if b, err := encodeAsAVIF(img, 75); err == nil && len(b) > 0 {
-			return b, "image/avif"
-		}
-		// Fall through to WebP if AVIF fails
-		fallthrough
-	case "webp":
-		if b, err := encodeAsWebP(img, 85); err == nil && len(b) > 0 {
-			return b, "image/webp"
-		}
+// Encode writes an icon in the given format: PNG, WebP or AVIF.
+func Encode(ctx context.Context, icon *image.NRGBA, format Kind) ([]byte, error) {
+	if err := cpus.Acquire(ctx, 1); err != nil {
+		return nil, err
 	}
+	defer cpus.Release(1)
 
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err == nil {
-		return buf.Bytes(), "image/png"
-	}
-	return nil, ""
-}
-
-func ContentTypeFor(format string) string {
+	var b bytes.Buffer
+	var err error
 	switch format {
-	case "avif":
-		return "image/avif"
-	case "webp":
-		return "image/webp"
+	case AVIF:
+		err = encodeAVIF(ctx, &b, icon)
+	case WebP:
+		err = nativewebp.Encode(&b, icon, nil)
 	default:
-		return "image/png"
+		encoder := png.Encoder{BufferPool: pngBuffers{}}
+		err = encoder.Encode(&b, icon)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(b.Bytes()), nil
 }
+
+// pngBuffers lets the encoder reuse its buffers, which are 1 MB each time.
+type pngBuffers struct{}
+
+var pngPool sync.Pool
+
+func (pngBuffers) Get() *png.EncoderBuffer {
+	b, _ := pngPool.Get().(*png.EncoderBuffer)
+	return b
+}
+
+func (pngBuffers) Put(b *png.EncoderBuffer) { pngPool.Put(b) }

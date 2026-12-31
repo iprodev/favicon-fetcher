@@ -1,184 +1,216 @@
 package ratelimit
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
 )
 
-func TestLimiter_Unlimited(t *testing.T) {
-	tests := []struct {
-		name             string
-		globalRate       int
-		globalBurst      int
-		ipRate           int
-		ipBurst          int
-		expectLimiter    bool
-		testRequests     int
-		expectAllAllowed bool
-	}{
-		{
-			name:             "Both unlimited (0,0)",
-			globalRate:       0,
-			globalBurst:      0,
-			ipRate:           0,
-			ipBurst:          0,
-			expectLimiter:    false,
-			testRequests:     100,
-			expectAllAllowed: true,
-		},
-		{
-			name:             "IP unlimited, global limited",
-			globalRate:       10,
-			globalBurst:      20,
-			ipRate:           0,
-			ipBurst:          0,
-			expectLimiter:    true,
-			testRequests:     30,
-			expectAllAllowed: false,
-		},
-		{
-			name:             "Global unlimited, IP limited",
-			globalRate:       0,
-			globalBurst:      0,
-			ipRate:           5,
-			ipBurst:          10,
-			expectLimiter:    true,
-			testRequests:     20,
-			expectAllAllowed: false,
-		},
-		{
-			name:             "Both limited",
-			globalRate:       100,
-			globalBurst:      200,
-			ipRate:           10,
-			ipBurst:          20,
-			expectLimiter:    true,
-			testRequests:     30,
-			expectAllAllowed: false,
-		},
-	}
+// clock is a time that only moves when a test says so.
+type clock struct{ t time.Time }
 
+func (c *clock) now() time.Time { return c.t }
+
+func newLimiter(c Config) (*Limiter, *clock) {
+	l := New(c)
+	k := &clock{l.now()}
+	l.now = k.now
+	return l, k
+}
+
+var (
+	alice = netip.MustParseAddr("203.0.113.7")
+	bob   = netip.MustParseAddr("198.51.100.9")
+)
+
+func allowed(l *Limiter, visitor netip.Addr, requests int) (n int) {
+	for range requests {
+		if ok, _ := l.Allow(visitor); ok {
+			n++
+		}
+	}
+	return n
+}
+
+func TestNoLimit(t *testing.T) {
+	l := New(Config{})
+	if l != nil {
+		t.Fatal("a limiter without limits")
+	}
+	called := false
+	l.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })).ServeHTTP(nil, nil)
+	if !called {
+		t.Error("the request was not answered")
+	}
+}
+
+func TestBurstAndRate(t *testing.T) {
+	for name, c := range map[string]Config{
+		"for each visitor": {IPRate: 10, IPBurst: 25},
+		"for all":          {Rate: 10, Burst: 25},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, k := newLimiter(c)
+			if n := allowed(l, alice, 100); n != 25 {
+				t.Errorf("%d requests at once, want 25", n)
+			}
+			k.t = k.t.Add(time.Second)
+			if n := allowed(l, alice, 100); n != 10 {
+				t.Errorf("%d requests a second later, want 10", n)
+			}
+			k.t = k.t.Add(time.Hour)
+			if n := allowed(l, alice, 100); n != 25 {
+				t.Errorf("%d requests after a long time, want 25", n)
+			}
+		})
+	}
+	l, _ := newLimiter(Config{IPRate: 5})
+	if n := allowed(l, alice, 100); n != 10 {
+		t.Errorf("default burst is %d, want twice the rate", n)
+	}
+}
+
+func TestWait(t *testing.T) {
+	l, k := newLimiter(Config{IPRate: 2, IPBurst: 1})
+	allowed(l, alice, 1)
+	_, wait := l.Allow(alice)
+	if wait != 500*time.Millisecond {
+		t.Errorf("wait is %v, want 500ms", wait)
+	}
+	k.t = k.t.Add(wait)
+	if ok, _ := l.Allow(alice); !ok {
+		t.Error("refused after waiting as long as asked")
+	}
+}
+
+// In v1.0.5 one visitor over the limit used up what all visitors share.
+func TestOneVisitorCannotBlockOthers(t *testing.T) {
+	l, _ := newLimiter(Config{Rate: 100, Burst: 200, IPRate: 10, IPBurst: 20})
+	if n := allowed(l, alice, 1000); n != 20 {
+		t.Errorf("%d requests of one visitor, want 20", n)
+	}
+	if n := allowed(l, bob, 10); n != 10 {
+		t.Errorf("%d of 10 requests of another visitor, want all", n)
+	}
+}
+
+func TestVisitorsAreForgotten(t *testing.T) {
+	l, k := newLimiter(Config{IPRate: 10, IPBurst: 20})
+	for i := range 5000 {
+		l.Allow(netip.AddrFrom4([4]byte{8, 8, byte(i >> 8), byte(i)}))
+	}
+	k.t = k.t.Add(3 * time.Second)
+	l.Allow(alice)
+	if n := len(l.visitor); n != 1 {
+		t.Errorf("%d visitors in memory, want 1", n)
+	}
+}
+
+func TestIPv6NetworkIsOneVisitor(t *testing.T) {
+	l, _ := newLimiter(Config{IPRate: 1, IPBurst: 5})
+	n := 0
+	for i := range 100 {
+		n += allowed(l, netip.MustParseAddr(fmt.Sprintf("2a00:1450:4001:801::%x", i)), 1)
+	}
+	if n != 5 {
+		t.Errorf("%d requests from one network, want 5", n)
+	}
+}
+
+func TestVisitorOf(t *testing.T) {
+	cloud, err := ParseProxies("173.245.48.0/20, 2400:cb00::/32,192.0.2.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	none, err := ParseProxies("none")
+	if err != nil || none == nil {
+		t.Fatal("none must be an empty list, not a missing one")
+	}
+	tests := []struct {
+		name      string
+		proxies   []netip.Prefix
+		peer      string
+		forwarded []string
+		realIP    string
+		want      string
+	}{
+		{"direct", nil, "203.0.113.7:99", nil, "", "203.0.113.7"},
+		{"direct, IPv6", nil, "[2a00::7]:99", nil, "", "2a00::7"},
+		{"direct, with a made-up header", nil, "203.0.113.7:99", []string{"1.2.3.4"}, "1.2.3.4", "203.0.113.7"},
+		{"nginx on this machine", nil, "127.0.0.1:99", []string{"203.0.113.7"}, "", "203.0.113.7"},
+		{"nginx, visitor sent a made-up header", nil, "127.0.0.1:99", []string{"1.2.3.4, 203.0.113.7"}, "", "203.0.113.7"},
+		{"the same as two headers", nil, "127.0.0.1:99", []string{"1.2.3.4", "203.0.113.7"}, "", "203.0.113.7"},
+		{"two proxies", nil, "172.17.0.1:99", []string{"1.2.3.4, 203.0.113.7, 10.0.0.2"}, "", "203.0.113.7"},
+		{"only X-Real-IP", nil, "127.0.0.1:99", nil, "203.0.113.7", "203.0.113.7"},
+		{"nonsense in the header", nil, "127.0.0.1:99", []string{"x, 203.0.113.7, y"}, "", "127.0.0.1"},
+		{"visitor on the same network", nil, "127.0.0.1:99", []string{"192.168.1.5"}, "", "192.168.1.5"},
+		{"unknown proxy", none, "127.0.0.1:99", []string{"203.0.113.7"}, "", "127.0.0.1"},
+		{"named proxy", cloud, "173.245.48.9:99", []string{"1.2.3.4, 203.0.113.7"}, "", "203.0.113.7"},
+		{"named proxy, IPv4 as IPv6", cloud, "[::ffff:173.245.48.9]:99", []string{"203.0.113.7"}, "", "203.0.113.7"},
+		{"broken peer address", nil, "@", nil, "", "invalid IP"},
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create limiter (or not)
-			var limiter *Limiter
-			if tt.globalRate > 0 || tt.ipRate > 0 {
-				limiter = NewLimiter(tt.globalRate, tt.globalBurst, tt.ipRate, tt.ipBurst)
-				defer limiter.Stop()
+			l := New(Config{IPRate: 1, TrustedProxies: tt.proxies})
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.RemoteAddr = tt.peer
+			for _, v := range tt.forwarded {
+				r.Header.Add("X-Forwarded-For", v)
 			}
-
-			// Check if limiter was created as expected
-			if (limiter != nil) != tt.expectLimiter {
-				t.Errorf("Expected limiter=%v, got limiter=%v", tt.expectLimiter, limiter != nil)
+			if tt.realIP != "" {
+				r.Header.Set("X-Real-IP", tt.realIP)
 			}
-
-			// If no limiter expected, skip request testing
-			if limiter == nil {
-				return
+			if got := l.visitorOf(r).String(); got != tt.want {
+				t.Errorf("visitor is %s, want %s", got, tt.want)
 			}
-
-			// Test requests
-			allowed := 0
-			denied := 0
-			testIP := "192.168.1.1"
-
-			for i := 0; i < tt.testRequests; i++ {
-				if limiter.Allow(testIP) {
-					allowed++
-				} else {
-					denied++
-				}
-			}
-
-			// Check if all were allowed as expected
-			if tt.expectAllAllowed {
-				if denied > 0 {
-					t.Errorf("Expected all %d requests to be allowed, but %d were denied", tt.testRequests, denied)
-				}
-			} else {
-				if denied == 0 {
-					t.Errorf("Expected some requests to be denied, but all %d were allowed", tt.testRequests)
-				}
-			}
-
-			t.Logf("Allowed: %d, Denied: %d", allowed, denied)
 		})
 	}
 }
 
-func TestLimiter_IPUnlimited(t *testing.T) {
-	// Create limiter with IP rate = 0 (unlimited)
-	limiter := NewLimiter(0, 0, 0, 0)
-	if limiter != nil {
-		t.Error("Expected nil limiter when both rates are 0")
-		limiter.Stop()
-		return
-	}
-
-	// Create limiter with only IP rate = 0
-	limiter = NewLimiter(100, 200, 0, 0)
-	defer limiter.Stop()
-
-	// Test that IP limiting is disabled
-	testIP := "10.0.0.1"
-	allowed := 0
-
-	// Try 1000 requests - should not be limited by IP
-	for i := 0; i < 1000; i++ {
-		if limiter.Allow(testIP) {
-			allowed++
+func TestParseProxiesRefusesNonsense(t *testing.T) {
+	for _, s := range []string{"x", "10.0.0.0/99", "1.2.3"} {
+		if p, err := ParseProxies(s); err == nil {
+			t.Errorf("ParseProxies(%q) = %v", s, p)
 		}
-		// Small delay to not hit global limit instantly
-		time.Sleep(time.Millisecond)
 	}
-
-	// With global rate of 100/s and 1000 requests over 1 second,
-	// most should be allowed (burst helps)
-	if allowed < 100 {
-		t.Errorf("Expected at least 100 requests allowed with global rate 100/s, got %d", allowed)
-	}
-
-	t.Logf("With ipRate=0 (unlimited): %d/%d requests allowed", allowed, 1000)
 }
 
-func TestLimiter_GlobalUnlimited(t *testing.T) {
-	// Create limiter with global rate = 0 (unlimited)
-	limiter := NewLimiter(0, 0, 5, 10)
-	defer limiter.Stop()
-
-	// Test multiple IPs
-	ips := []string{"192.168.1.1", "192.168.1.2", "192.168.1.3"}
-
-	for _, ip := range ips {
-		allowed := 0
-		denied := 0
-
-		// Try 20 requests per IP
-		for i := 0; i < 20; i++ {
-			if limiter.Allow(ip) {
-				allowed++
-			} else {
-				denied++
+// In v1.0.5 a made-up header got around the limit completely.
+func TestMiddleware(t *testing.T) {
+	l, _ := newLimiter(Config{IPRate: 10, IPBurst: 20})
+	h := l.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	answered := 0
+	for i := range 500 {
+		r := httptest.NewRequest(http.MethodGet, "/favicons", nil)
+		r.RemoteAddr = "127.0.0.1:5555"
+		r.Header.Set("X-Forwarded-For", fmt.Sprintf("1.2.%d.%d, 203.0.113.7", i/250, i%250))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		switch w.Code {
+		case http.StatusNoContent:
+			answered++
+		case http.StatusTooManyRequests:
+			if w.Header().Get("Retry-After") != "1" {
+				t.Fatalf("Retry-After is %q, want 1", w.Header().Get("Retry-After"))
 			}
+		default:
+			t.Fatalf("status %d", w.Code)
 		}
-
-		// With IP rate of 5/s and burst of 10, should allow ~10-15 initially
-		if allowed < 5 {
-			t.Errorf("IP %s: Expected at least 5 allowed, got %d", ip, allowed)
-		}
-
-		t.Logf("IP %s: Allowed=%d, Denied=%d", ip, allowed, denied)
+	}
+	if answered != 20 {
+		t.Errorf("%d requests answered, want 20", answered)
 	}
 }
 
-func TestTokenBucket_ZeroRate(t *testing.T) {
-	// This shouldn't happen in practice due to checks in Allow(),
-	// but let's ensure it doesn't panic
-	bucket := newTokenBucket(0, 0)
-
-	// Should not panic
-	allowed := bucket.allow()
-
-	// With zero rate, should be denied after initial token is used
-	t.Logf("Zero rate bucket allowed: %v", allowed)
+func BenchmarkAllow(b *testing.B) {
+	l := New(Config{Rate: 1e9, IPRate: 1e9})
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			l.Allow(alice)
+		}
+	})
 }

@@ -1,304 +1,218 @@
+// Package metrics counts what the server does and shows it to Prometheus.
+//
+// The set of series is fixed, so visitors cannot make it grow.
 package metrics
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// Metrics holds all application metrics
-type Metrics struct {
-	// Request metrics
-	requestsTotal    uint64
-	requestsDuration sync.Map // URL path -> []float64
-	requestsInFlight int64
-	requestsByStatus sync.Map // Status code -> count
+// Value is a number that can be changed from many goroutines.
+type Value struct{ n atomic.Int64 }
 
-	// Cache metrics
-	cacheHits      uint64
-	cacheMisses    uint64
-	cacheSize      int64
-	cacheEvictions uint64
+// Add adds n.
+func (v *Value) Add(n int64) { v.n.Add(n) }
 
-	// Error metrics
-	errorsTotal  uint64
-	errorsByType sync.Map // Error type -> count
+// Set replaces the number.
+func (v *Value) Set(n int64) { v.n.Store(n) }
 
-	// Icon fetch metrics
-	iconFetchesTotal  uint64
-	iconFetchDuration sync.Map // Domain -> []float64
-	iconFetchErrors   uint64
+// Get returns the number.
+func (v *Value) Get() int64 { return v.n.Load() }
 
-	// Discovery metrics
-	candidatesFound     uint64
-	candidatesProcessed uint64
+// The numbers that other packages change.
+var (
+	// MemoryHits and DiskHits count icons served without visiting a website.
+	MemoryHits, DiskHits Value
+	// CacheMisses counts requests that had to wait for a website.
+	CacheMisses    Value
+	CacheSize      Value
+	CacheEvictions Value
 
-	mu sync.RWMutex
+	// IconFetches counts downloads of icons, IconFetchErrors those that failed.
+	IconFetches, IconFetchErrors Value
+	// CandidatesFound counts icons named by pages, CandidatesProcessed those tried.
+	CandidatesFound, CandidatesProcessed Value
+
+	LimitedByIP, LimitedGlobally Value
+	// UnusableIcons counts files that could not be decoded.
+	UnusableIcons Value
+)
+
+var (
+	started  = time.Now()
+	inFlight Value
+	statuses [600]Value
+)
+
+// limits are the upper bounds of the duration buckets, in milliseconds.
+var limits = [...]float64{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000}
+
+type histogram struct {
+	path    string
+	buckets [len(limits) + 1]Value
+	micros  Value
 }
 
 var (
-	globalMetrics = &Metrics{}
-	startTime     = time.Now()
+	histogramsMu sync.Mutex
+	histograms   []*histogram
 )
 
-// Get returns the global metrics instance
-func Get() *Metrics {
-	return globalMetrics
-}
-
-// Reset resets all metrics (for testing)
-func Reset() {
-	globalMetrics = &Metrics{}
-	startTime = time.Now()
-}
-
-// Request metrics
-
-func (m *Metrics) IncRequests() {
-	atomic.AddUint64(&m.requestsTotal, 1)
-}
-
-func (m *Metrics) IncRequestInFlight() {
-	atomic.AddInt64(&m.requestsInFlight, 1)
-}
-
-func (m *Metrics) DecRequestInFlight() {
-	atomic.AddInt64(&m.requestsInFlight, -1)
-}
-
-func (m *Metrics) GetRequestsInFlight() int64 {
-	return atomic.LoadInt64(&m.requestsInFlight)
-}
-
-func (m *Metrics) RecordRequestDuration(path string, duration time.Duration) {
-	ms := float64(duration) / float64(time.Millisecond)
-
-	val, _ := m.requestsDuration.LoadOrStore(path, &sync.Map{})
-	durMap := val.(*sync.Map)
-
-	bucket := getBucket(ms)
-	count, _ := durMap.LoadOrStore(bucket, new(uint64))
-	atomic.AddUint64(count.(*uint64), 1)
-}
-
-func (m *Metrics) RecordRequestStatus(status int) {
-	count, _ := m.requestsByStatus.LoadOrStore(status, new(uint64))
-	atomic.AddUint64(count.(*uint64), 1)
-}
-
-// Cache metrics
-
-func (m *Metrics) IncCacheHit() {
-	atomic.AddUint64(&m.cacheHits, 1)
-}
-
-func (m *Metrics) IncCacheMiss() {
-	atomic.AddUint64(&m.cacheMisses, 1)
-}
-
-func (m *Metrics) SetCacheSize(size int64) {
-	atomic.StoreInt64(&m.cacheSize, size)
-}
-
-func (m *Metrics) IncCacheEviction() {
-	atomic.AddUint64(&m.cacheEvictions, 1)
-}
-
-func (m *Metrics) GetCacheHitRate() float64 {
-	hits := atomic.LoadUint64(&m.cacheHits)
-	misses := atomic.LoadUint64(&m.cacheMisses)
-	total := hits + misses
-	if total == 0 {
-		return 0
-	}
-	return float64(hits) / float64(total)
-}
-
-// Error metrics
-
-func (m *Metrics) IncError(errorType string) {
-	atomic.AddUint64(&m.errorsTotal, 1)
-	count, _ := m.errorsByType.LoadOrStore(errorType, new(uint64))
-	atomic.AddUint64(count.(*uint64), 1)
-}
-
-// Icon fetch metrics
-
-func (m *Metrics) IncIconFetch() {
-	atomic.AddUint64(&m.iconFetchesTotal, 1)
-}
-
-func (m *Metrics) IncIconFetchError() {
-	atomic.AddUint64(&m.iconFetchErrors, 1)
-}
-
-func (m *Metrics) RecordIconFetchDuration(domain string, duration time.Duration) {
-	ms := float64(duration) / float64(time.Millisecond)
-
-	val, _ := m.iconFetchDuration.LoadOrStore(domain, &sync.Map{})
-	durMap := val.(*sync.Map)
-
-	bucket := getBucket(ms)
-	count, _ := durMap.LoadOrStore(bucket, new(uint64))
-	atomic.AddUint64(count.(*uint64), 1)
-}
-
-// Discovery metrics
-
-func (m *Metrics) AddCandidatesFound(count int) {
-	atomic.AddUint64(&m.candidatesFound, uint64(count))
-}
-
-func (m *Metrics) AddCandidatesProcessed(count int) {
-	atomic.AddUint64(&m.candidatesProcessed, uint64(count))
-}
-
-// Prometheus exposition
-
-func (m *Metrics) Handler() http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-
-		// General info
-		writeMetric(w, "favicon_build_info", "gauge", 1, map[string]string{
-			"version": "1.0.0",
-		})
-		writeMetric(w, "favicon_uptime_seconds", "gauge", time.Since(startTime).Seconds(), nil)
-
-		// Request metrics
-		writeMetric(w, "favicon_requests_total", "counter", atomic.LoadUint64(&m.requestsTotal), nil)
-		writeMetric(w, "favicon_requests_in_flight", "gauge", m.GetRequestsInFlight(), nil)
-
-		// Write request duration histogram
-		m.requestsDuration.Range(func(key, value interface{}) bool {
-			path := key.(string)
-			durMap := value.(*sync.Map)
-			durMap.Range(func(k, v interface{}) bool {
-				bucket := k.(string)
-				count := atomic.LoadUint64(v.(*uint64))
-				writeMetric(w, "favicon_request_duration_milliseconds_bucket", "counter", count, map[string]string{
-					"path": path,
-					"le":   bucket,
-				})
-				return true
-			})
-			return true
-		})
-
-		// Write status code metrics
-		m.requestsByStatus.Range(func(key, value interface{}) bool {
-			status := key.(int)
-			count := atomic.LoadUint64(value.(*uint64))
-			writeMetric(w, "favicon_requests_by_status_total", "counter", count, map[string]string{
-				"status": http.StatusText(status),
-				"code":   fmt.Sprintf("%d", status),
-			})
-			return true
-		})
-
-		// Cache metrics
-		writeMetric(w, "favicon_cache_hits_total", "counter", atomic.LoadUint64(&m.cacheHits), nil)
-		writeMetric(w, "favicon_cache_misses_total", "counter", atomic.LoadUint64(&m.cacheMisses), nil)
-		writeMetric(w, "favicon_cache_hit_rate", "gauge", m.GetCacheHitRate(), nil)
-		writeMetric(w, "favicon_cache_size_bytes", "gauge", atomic.LoadInt64(&m.cacheSize), nil)
-		writeMetric(w, "favicon_cache_evictions_total", "counter", atomic.LoadUint64(&m.cacheEvictions), nil)
-
-		// Error metrics
-		writeMetric(w, "favicon_errors_total", "counter", atomic.LoadUint64(&m.errorsTotal), nil)
-		m.errorsByType.Range(func(key, value interface{}) bool {
-			errorType := key.(string)
-			count := atomic.LoadUint64(value.(*uint64))
-			writeMetric(w, "favicon_errors_by_type_total", "counter", count, map[string]string{
-				"type": errorType,
-			})
-			return true
-		})
-
-		// Icon fetch metrics
-		writeMetric(w, "favicon_icon_fetches_total", "counter", atomic.LoadUint64(&m.iconFetchesTotal), nil)
-		writeMetric(w, "favicon_icon_fetch_errors_total", "counter", atomic.LoadUint64(&m.iconFetchErrors), nil)
-
-		// Discovery metrics
-		writeMetric(w, "favicon_candidates_found_total", "counter", atomic.LoadUint64(&m.candidatesFound), nil)
-		writeMetric(w, "favicon_candidates_processed_total", "counter", atomic.LoadUint64(&m.candidatesProcessed), nil)
-	}
-}
-
-func writeMetric(w http.ResponseWriter, name, metricType string, value interface{}, labels map[string]string) {
-	// Write TYPE comment (once per metric name)
-	fmt.Fprintf(w, "# TYPE %s %s\n", name, metricType)
-
-	// Write metric
-	fmt.Fprint(w, name)
-
-	if len(labels) > 0 {
-		fmt.Fprint(w, "{")
-		first := true
-		for k, v := range labels {
-			if !first {
-				fmt.Fprint(w, ",")
-			}
-			fmt.Fprintf(w, "%s=\"%s\"", k, v)
-			first = false
-		}
-		fmt.Fprint(w, "}")
-	}
-
-	fmt.Fprint(w, " ")
-
-	switch v := value.(type) {
-	case int:
-		fmt.Fprintf(w, "%d", v)
-	case int64:
-		fmt.Fprintf(w, "%d", v)
-	case uint64:
-		fmt.Fprintf(w, "%d", v)
-	case float64:
-		fmt.Fprintf(w, "%.6f", v)
-	}
-
-	fmt.Fprint(w, "\n")
-}
-
-func getBucket(ms float64) string {
-	buckets := []float64{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000}
-	for _, b := range buckets {
-		if ms <= b {
-			return fmt.Sprintf("%.0f", b)
+func histogramFor(path string) *histogram {
+	histogramsMu.Lock()
+	defer histogramsMu.Unlock()
+	for _, h := range histograms {
+		if h.path == path {
+			return h
 		}
 	}
-	return "+Inf"
+	h := &histogram{path: path}
+	histograms = append(histograms, h)
+	return h
 }
 
-// Middleware for automatic request tracking
-func Middleware(next http.Handler) http.Handler {
+// Track counts the requests that a handler answers, under a fixed name.
+func Track(path string, next http.Handler) http.Handler {
+	h := histogramFor(path)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		m := Get()
-		m.IncRequests()
-		m.IncRequestInFlight()
-		defer m.DecRequestInFlight()
-
 		start := time.Now()
-
-		// Wrap response writer to capture status
-		sw := &statusWriter{ResponseWriter: w, status: 200}
-
-		next.ServeHTTP(sw, r)
-
-		duration := time.Since(start)
-		m.RecordRequestDuration(r.URL.Path, duration)
-		m.RecordRequestStatus(sw.status)
+		inFlight.Add(1)
+		rec := Record(w)
+		defer func() {
+			inFlight.Add(-1)
+			took := time.Since(start)
+			h.micros.Add(took.Microseconds())
+			i := 0
+			for ms := float64(took) / float64(time.Millisecond); i < len(limits) && ms > limits[i]; {
+				i++
+			}
+			h.buckets[i].Add(1)
+			if rec.Status > 0 && rec.Status < len(statuses) {
+				statuses[rec.Status].Add(1)
+			}
+		}()
+		next.ServeHTTP(rec, r)
 	})
 }
 
-type statusWriter struct {
+// Recorder remembers the status of a response.
+type Recorder struct {
 	http.ResponseWriter
-	status int
+	Status int
 }
 
-func (w *statusWriter) WriteHeader(status int) {
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
+// Record returns a Recorder for w, which is w itself if it already is one.
+func Record(w http.ResponseWriter) *Recorder {
+	if rec, ok := w.(*Recorder); ok {
+		return rec
+	}
+	return &Recorder{ResponseWriter: w, Status: http.StatusOK}
+}
+
+// WriteHeader implements http.ResponseWriter.
+func (r *Recorder) WriteHeader(status int) {
+	r.Status = status
+	r.ResponseWriter.WriteHeader(status)
+}
+
+// Unwrap lets http.ResponseController reach the original writer.
+func (r *Recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// Handler shows all numbers in the text format of Prometheus.
+func Handler(version string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		var b bytes.Buffer
+		write(&b, version)
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_, _ = w.Write(b.Bytes())
+	}
+}
+
+var escape = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+
+func write(b *bytes.Buffer, version string) {
+	family := func(name, kind, help string) {
+		fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)
+	}
+	single := func(name, kind, help string, value any) {
+		family(name, kind, help)
+		fmt.Fprintf(b, "%s %v\n", name, value)
+	}
+	labeled := func(name, label, value string, n int64) {
+		fmt.Fprintf(b, "%s{%s=\"%s\"} %d\n", name, label, escape.Replace(value), n)
+	}
+
+	family("favicon_build_info", "gauge", "Version of the server.")
+	labeled("favicon_build_info", "version", version, 1)
+	single("favicon_uptime_seconds", "gauge", "Time since the start.", strconv.FormatFloat(time.Since(started).Seconds(), 'f', 3, 64))
+
+	histogramsMu.Lock()
+	histograms := histograms
+	histogramsMu.Unlock()
+	var requests int64
+	for _, h := range histograms {
+		for i := range h.buckets {
+			requests += h.buckets[i].Get()
+		}
+	}
+	single("favicon_requests_total", "counter", "Requests answered.", requests)
+	single("favicon_requests_in_flight", "gauge", "Requests being answered.", inFlight.Get())
+
+	const duration = "favicon_request_duration_milliseconds"
+	family(duration, "histogram", "Time to answer a request.")
+	for _, h := range histograms {
+		path := escape.Replace(h.path)
+		var count int64
+		for i := range h.buckets {
+			count += h.buckets[i].Get()
+			le := "+Inf"
+			if i < len(limits) {
+				le = strconv.FormatFloat(limits[i], 'g', -1, 64)
+			}
+			fmt.Fprintf(b, "%s_bucket{path=\"%s\",le=\"%s\"} %d\n", duration, path, le, count)
+		}
+		fmt.Fprintf(b, "%s_sum{path=\"%s\"} %g\n", duration, path, float64(h.micros.Get())/1000)
+		fmt.Fprintf(b, "%s_count{path=\"%s\"} %d\n", duration, path, count)
+	}
+
+	family("favicon_requests_by_status_total", "counter", "Requests answered, by status.")
+	for code := range statuses {
+		if n := statuses[code].Get(); n > 0 {
+			fmt.Fprintf(b, "favicon_requests_by_status_total{status=\"%s\",code=\"%d\"} %d\n", http.StatusText(code), code, n)
+		}
+	}
+
+	memory, disk, misses := MemoryHits.Get(), DiskHits.Get(), CacheMisses.Get()
+	single("favicon_cache_hits_total", "counter", "Icons served without visiting a website.", memory+disk)
+	family("favicon_cache_hits_by_tier_total", "counter", "The same, by where the icon was.")
+	labeled("favicon_cache_hits_by_tier_total", "tier", "memory", memory)
+	labeled("favicon_cache_hits_by_tier_total", "tier", "disk", disk)
+	single("favicon_cache_misses_total", "counter", "Requests that waited for a website.", misses)
+	rate := 0.0
+	if all := memory + disk + misses; all > 0 {
+		rate = float64(memory+disk) / float64(all)
+	}
+	single("favicon_cache_hit_rate", "gauge", "Part of the icons served without visiting a website.", strconv.FormatFloat(rate, 'f', 4, 64))
+	single("favicon_cache_size_bytes", "gauge", "Size of the cache on disk at the last cleaning.", CacheSize.Get())
+	single("favicon_cache_evictions_total", "counter", "Files removed from the cache on disk.", CacheEvictions.Get())
+
+	ip, global, unusable, failed := LimitedByIP.Get(), LimitedGlobally.Get(), UnusableIcons.Get(), IconFetchErrors.Get()
+	single("favicon_errors_total", "counter", "Errors of any type.", ip+global+unusable+failed)
+	family("favicon_errors_by_type_total", "counter", "Errors by type.")
+	labeled("favicon_errors_by_type_total", "type", "rate_limit_ip", ip)
+	labeled("favicon_errors_by_type_total", "type", "rate_limit_global", global)
+	labeled("favicon_errors_by_type_total", "type", "icon_fetch", failed)
+	labeled("favicon_errors_by_type_total", "type", "icon_unusable", unusable)
+
+	single("favicon_icon_fetches_total", "counter", "Icons downloaded.", IconFetches.Get())
+	single("favicon_icon_fetch_errors_total", "counter", "Icons that could not be downloaded.", failed)
+	single("favicon_candidates_found_total", "counter", "Icons named by web pages.", CandidatesFound.Get())
+	single("favicon_candidates_processed_total", "counter", "Icons that were tried.", CandidatesProcessed.Get())
 }
