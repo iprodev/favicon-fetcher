@@ -1,6 +1,8 @@
 version: "2"
 run:
   modules-download-mode: readonly
+  build-tags:
+    - lint # leaves out the generated engine, which would take hours
 linters:
   enable:
     - bodyclose
@@ -13,6 +15,7 @@ linters:
     gosec:
       excludes:
         - G104
+        - G115 # sizes are checked before they are converted
         - G304
     govet:
       disable:

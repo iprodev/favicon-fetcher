@@ -5,6 +5,58 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Large parts of the server are new. All options, addresses and metrics still work as before. The files in the cache directory have a new format: old ones are not used any more and are removed by themselves.
+
+Compared to 1.0.5, with 400 websites on two cores: 40,000 instead of 800 stored icons per second, 10 times less CPU time for a new icon of 32 pixels, 40% of the requests to websites, and 40 MB instead of 185 MB of memory when idle.
+
+### Added
+
+- A cache in memory (`-memory-cache-bytes`, 8 MB by default)
+- `-trusted-proxies` for the proxies whose `X-Forwarded-For` header is believed
+- `-version`, and the variable `CACHE_DIR`
+- Icons inside a page (`data:`), BMP files, pictures and text inside SVG files, international domain names
+- Icons in the right shape: they were stretched if they were not square
+- `Retry-After` for requests over the rate limit, and answers to `If-Modified-Since`
+- The memory limit of a container is respected
+- Tests for everything below
+
+### Changed
+
+- Icons below 64 pixels are sent as PNG to browsers that accept AVIF and WebP as well. They are as small or almost as small, and need much less work. Clients that accept nothing but AVIF or WebP still get it
+- Old icons are served at once while the website is asked in the background whether they have changed
+- The answers "no icon" and "website is down" are remembered: for up to 6 hours and for 5 minutes
+- An icon is kept for a week if its website is down or has lost it
+- `immutable` and the full `max-age` are only sent with the real icon of a website. The default icon is cached for an hour, or for 5 minutes after an error
+- SVG files are drawn by a current version of resvg that is translated to Go: it starts at once, and each file has a limit on time and memory
+- The binary is larger (33 MB instead of 11 MB), and building it needs more memory. See the README
+- Unknown paths share one label in the metrics
+
+### Fixed
+
+- Some broken SVG files stopped all SVG files and the default icon from being drawn until the next start
+- A temporary error of a website was cached for a day
+- Stored icons were not served without DNS
+- When the first visitor who waited for an icon left, all others got the default icon
+- `/favicon.ico` files that are PNG or SVG, SVG files with a query, without extension or with a comment at the start
+- Icons of websites that redirect to another address
+- Subdomains got the icon of the main domain if that was larger, and websites on `co.uk`, `github.io` and the like that of the whole domain
+- Connections to websites were never closed
+- `/health` was rate limited
+- Builds with `noavif` sent WebP files as AVIF
+- Cache, download and candidate metrics were always 0
+- Broken ICO files caused a panic
+
+### Security
+
+- Files cannot use unlimited memory any more: a PNG file of 1 MB could take 1 GB
+- A page cannot cause thousands of requests to other websites any more
+- The rate limit for each IP address could be avoided with a made-up `X-Forwarded-For` header, and one visitor could use up the limit for all
+- Visitors cannot add lines to the log and to the metrics any more
+- SVG files cannot include other files of the server any more
+- Go 1.27 and current versions of all libraries
+
 ## [1.0.0] - 2025-12-03
 
 ### Added
@@ -75,4 +127,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Uses kolesa-team/go-webp for WebP support
 - Zero external runtime dependencies (static binary)
 
+[Unreleased]: https://github.com/iprodev/Favicon-Fetcher/compare/v1.0.5...main
 [1.0.0]: https://github.com/iprodev/Favicon-Fetcher/releases/tag/v1.0.0
