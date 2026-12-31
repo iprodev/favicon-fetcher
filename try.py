@@ -68,7 +68,25 @@ b = io.BytesIO(); sheet.save(b, "WEBP", quality=88)
 data = base64.b64encode(b.getvalue()).decode()
 print("SHEET", len(data))
 for i in range(0, len(data), 3000): print("@@"+data[i:i+3000])
-print("LOG of the new server for globes")
+
+import glob
+pages = {}
+for f in glob.glob("/tmp/c-new/resolved/*"):
+    r = json.loads(open(f,"rb").read().split(b"\n")[0]); pages[r["address"]] = r
+print("DETAILS")
+for f in sorted(glob.glob("/tmp/c-new/resized/*"), key=lambda f: json.loads(open(f,"rb").read().split(b"\n")[0])["page"]):
+    r = json.loads(open(f,"rb").read().split(b"\n")[0])
+    img = open(f,"rb").read().split(b"\n",1)[1]
+    size = Image.open(io.BytesIO(img)).size[0] if img else 0
+    final = pages.get(r["page"],{}).get("url","")
+    print("D", r["page"], size, "natural", r.get("natural",0), r.get("source","-")[:140], "" if final == r["page"] else "-> "+final[:90])
+for site in ["openai.com","signal.org","aparat.com","redis.io","pkg.go.dev","hub.docker.com","app.docker.com","bilibili.com","docs.google.com","imdb.com","vk.com","maps.google.com","mail.google.com","go.dev"]:
+    r = pages.get("https://"+site+"/")
+    print("P", site, r and r.get("url"), json.dumps(r and r.get("icons")))
+for f in glob.glob("/tmp/c-new/orig/*"):
+    b = open(f,"rb").read(); h, _, body = b.partition(b"\n"); a = json.loads(h)["address"]
+    if any(x in a for x in ("openai.com","signal.org")) and body[:200].lstrip()[:1] == b"<": print("F", a, body[:3500].decode("utf8","replace").replace("\n"," "))
 bad = [s for s in SITES if result["new", s, 32][2]]
+print("LOG")
 for l in open("/tmp/new.log"):
-    if any(b in l for b in bad) and "INFO" not in l: print(l.rstrip()[:300])
+    if any(b in l for b in bad) and "INFO" not in l: print(l.rstrip()[:260])
