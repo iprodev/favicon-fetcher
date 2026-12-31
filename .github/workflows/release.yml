@@ -4,17 +4,54 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish, such as v1.2.0. The tag is made at the end.
+        required: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+
 jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      number: ${{ steps.version.outputs.number }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check the version
+        id: version
+        env:
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          number=${VERSION#v}
+          if ! [[ $number =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::This is not a version: $VERSION"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" != tag ] && git rev-parse -q --verify "refs/tags/v$number"; then
+            echo "::error::v$number has already been published"
+            exit 1
+          fi
+          echo "tag=v$number" >> "$GITHUB_OUTPUT"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
   ci:
+    needs: version
     uses: ./.github/workflows/ci.yml
 
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
-    needs: ci
+    needs: [version, ci]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -32,9 +69,10 @@ jobs:
           GOOS: ${{ matrix.os }}
           GOARCH: ${{ matrix.arch }}
           CGO_ENABLED: 0
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           go build -trimpath -tags wasm2go,nodynamic \
-            -ldflags="-s -w -X main.Version=${GITHUB_REF_NAME}" \
+            -ldflags="-s -w -X main.Version=$TAG" \
             -o "dist/favicon-server-${GOOS}-${GOARCH}$(go env GOEXE)" \
             ./cmd/server
 
@@ -44,41 +82,17 @@ jobs:
           path: dist/
           retention-days: 1
 
-  release:
-    name: Create Release
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: release
-          merge-multiple: true
-
-      - name: Checksums
-        run: cd release && sha256sum favicon-server-* | tee SHA256SUMS.txt
-
-      - uses: softprops/action-gh-release@v3
-        with:
-          name: Favicon Fetcher ${{ github.ref_name }}
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
-          files: release/*
-
   docker:
     name: Build Docker Image
-    needs: ci
+    needs: [version, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/favicon-fetcher
     steps:
       - uses: actions/checkout@v7
-
-      - name: Version without the v
-        id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
@@ -94,9 +108,48 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          build-args: VERSION=${{ github.ref_name }}
+          build-args: VERSION=${{ needs.version.outputs.tag }}
+          # A version for testing does not become the latest one.
           tags: |
-            ghcr.io/${{ github.repository_owner }}/favicon-fetcher:${{ steps.version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/favicon-fetcher:latest
+            ${{ env.IMAGE }}:${{ needs.version.outputs.number }}
+            ${{ !contains(needs.version.outputs.number, '-') && format('{0}:latest', env.IMAGE) || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  release:
+    name: Create Release
+    # The last step, so that a version is either complete or not there.
+    needs: [version, build, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd release && sha256sum favicon-server-* | tee SHA256SUMS.txt
+
+      - name: Notes from the changelog
+        env:
+          NUMBER: ${{ needs.version.outputs.number }}
+        run: |
+          awk -v start="## [$NUMBER]" '
+            /^## \[/ { found = index($0, start) == 1; next }
+            /^\[.*\]: / { found = 0 }
+            found' CHANGELOG.md | tee notes.md
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Favicon Fetcher ${{ needs.version.outputs.tag }}
+          body_path: notes.md
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.version.outputs.number, '-') }}
+          fail_on_unmatched_files: true
+          files: release/*
