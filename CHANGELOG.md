@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-31
+
 Large parts of the server are new. All options, addresses and metrics still work as before. The files in the cache directory have a new format: old ones are not used any more and are removed by themselves.
 
 Compared to 1.0.5, with 400 websites on two cores: 40,000 instead of 800 stored icons per second, 10 times less CPU time for a new icon of 32 pixels, 40% of the requests to websites, and 40 MB instead of 185 MB of memory when idle.
@@ -128,5 +130,6 @@ Compared to 1.0.5, with 400 websites on two cores: 40,000 instead of 800 stored 
 - Uses kolesa-team/go-webp for WebP support
 - Zero external runtime dependencies (static binary)
 
-[Unreleased]: https://github.com/iprodev/Favicon-Fetcher/compare/v1.0.5...main
+[Unreleased]: https://github.com/iprodev/Favicon-Fetcher/compare/v1.1.0...main
+[1.1.0]: https://github.com/iprodev/Favicon-Fetcher/compare/v1.0.5...v1.1.0
 [1.0.0]: https://github.com/iprodev/Favicon-Fetcher/releases/tag/v1.0.0

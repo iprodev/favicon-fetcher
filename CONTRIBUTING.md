@@ -10,6 +10,7 @@ Thank you for your interest in contributing to Favicon Fetcher! We welcome contr
 - [Making Changes](#making-changes)
 - [Testing](#testing)
 - [Submitting Changes](#submitting-changes)
+- [Releasing](#releasing)
 - [Style Guidelines](#style-guidelines)
 - [Reporting Bugs](#reporting-bugs)
 - [Feature Requests](#feature-requests)
@@ -242,6 +243,15 @@ Describe testing performed
 - [ ] Documentation updated
 - [ ] No new warnings
 ```
+
+## Releasing
+
+For maintainers:
+
+1. In `CHANGELOG.md`, put the notes under `[Unreleased]` below a heading with the new version and the date, and merge that
+2. On GitHub, open **Actions > Release > Run workflow** and enter the version, such as `v1.2.0`
+
+GitHub then runs all checks, builds the binaries and the Docker image, and at the end makes the tag and the release with the notes from the changelog. If anything fails before that, nothing is released, and it can be started again.
 
 ## Style Guidelines
 
