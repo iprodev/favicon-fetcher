@@ -128,6 +128,8 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
+          # Only the binaries: the Docker job leaves a report of its build here too.
+          pattern: favicon-server-*
           path: release
           merge-multiple: true
 
