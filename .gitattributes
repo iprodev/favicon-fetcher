@@ -1,0 +1,5 @@
+# Generated from Rust code, see internal/svg/rust
+internal/svg/engine/engine.go linguist-generated -diff
+internal/svg/engine/LICENSES.txt linguist-generated
+*.dat binary
+*.png binary

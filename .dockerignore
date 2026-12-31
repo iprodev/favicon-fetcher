@@ -57,3 +57,6 @@ Thumbs.db
 *.db
 *.sqlite
 *.sqlite3
+
+# Rust code that the SVG engine is made from
+internal/svg/rust/

@@ -1,0 +1,5 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+# build.sh sets the flags for the compiler. The most important one limits the
+# memory: a drawing can never use more than 48 MB, whatever the file asks for.

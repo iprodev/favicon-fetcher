@@ -32,4 +32,6 @@ logs/
 /tests/test-server
 /cache/
 /cache-dev/
+/internal/svg/rust/target/
+*.test.png
 coverage.*
