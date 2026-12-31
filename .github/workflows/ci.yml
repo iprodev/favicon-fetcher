@@ -115,6 +115,8 @@ jobs:
             curl -fsS http://localhost:9090/health && break
             sleep 1
           done
-          curl -fsS -o icon.png 'http://localhost:9090/favicons?domain=github.com&sz=64'
-          file icon.png | grep -q 'PNG image data, 64 x 64'
+          curl -fsS -D headers.txt -o icon.png 'http://localhost:9090/favicons?domain=github.com&sz=64'
           docker logs favicon
+          file icon.png | grep 'PNG image data, 64 x 64'
+          # Only the real icon of a website is sent with this, not the default one.
+          grep -i '^cache-control: .*immutable' headers.txt
