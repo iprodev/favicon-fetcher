@@ -162,9 +162,22 @@ func TestErrors(t *testing.T) {
 	type kind struct{ reached, exists, temporary bool }
 	web := webtest.New(t)
 	web.Site("a.com", func(w http.ResponseWriter, r *http.Request) {
-		var status int
-		_, _ = fmt.Sscanf(r.URL.Path, "/%d", &status)
-		w.WriteHeader(status)
+		switch r.URL.Path {
+		case "/lost":
+			panic(http.ErrAbortHandler)
+		case "/loop":
+			http.Redirect(w, r, "/loop", http.StatusFound)
+		case "/to-private":
+			http.Redirect(w, r, "https://private.com/", http.StatusFound)
+		case "/to-nowhere":
+			http.Redirect(w, r, "https://nowhere.com/", http.StatusFound)
+		case "/page":
+			_, _ = io.WriteString(w, "<html>")
+		default:
+			var status int
+			_, _ = fmt.Sscanf(r.URL.Path, "/%d", &status)
+			w.WriteHeader(status)
+		}
 	})
 	web.Site("down.com", nil)
 	web.Refuse("down.com", webtest.ErrRefused)
@@ -172,22 +185,30 @@ func TestErrors(t *testing.T) {
 	web.Refuse("dns.com", &net.DNSError{Err: "server misbehaving", IsTemporary: true})
 
 	for address, want := range map[string]kind{
-		"https://a.com/200":    {true, true, false},
-		"https://a.com/403":    {true, true, false},
-		"https://a.com/404":    {true, true, false},
-		"https://a.com/408":    {true, true, true},
-		"https://a.com/429":    {true, true, true},
-		"https://a.com/500":    {true, true, true},
-		"https://a.com/503":    {true, true, true},
-		"https://down.com/":    {false, true, true},
-		"https://nowhere.com/": {false, false, false},
-		"https://private.com/": {false, false, false},
-		"https://dns.com/":     {false, false, true},
+		"https://a.com/200":        {true, true, false},
+		"https://a.com/403":        {true, true, false},
+		"https://a.com/404":        {true, true, false},
+		"https://a.com/408":        {true, true, true},
+		"https://a.com/429":        {true, true, true},
+		"https://a.com/500":        {true, true, true},
+		"https://a.com/503":        {true, true, true},
+		"https://a.com/lost":       {true, true, true},
+		"http://a.com/lost":        {true, true, true},
+		"https://a.com/loop":       {true, true, false},
+		"https://a.com/to-private": {true, true, false},
+		"https://a.com/to-nowhere": {true, true, false},
+		"https://down.com/":        {false, true, true},
+		"https://nowhere.com/":     {false, false, false},
+		"https://private.com/":     {false, false, false},
+		"https://dns.com/":         {false, false, true},
 	} {
 		_, _, err := web.Client.Icon(t.Context(), address, fetch.Version{})
 		if got := (kind{fetch.Reached(err), fetch.Exists(err), fetch.Temporary(err)}); got != want {
 			t.Errorf("%s: got %+v, want %+v (%v)", address, got, want, err)
 		}
+	}
+	if _, _, err := web.Client.Icon(t.Context(), "https://a.com/page", fetch.Version{}); !errors.Is(err, fetch.ErrNotIcon) || fetch.Temporary(err) {
+		t.Errorf("a page instead of an icon: %v", err)
 	}
 }
 
@@ -361,7 +382,7 @@ func TestSilentWebsite(t *testing.T) {
 		web.Site("a.com", func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 		start := time.Now()
 		_, _, err := web.Client.Icon(t.Context(), "https://a.com/i", fetch.Version{})
-		if !fetch.Temporary(err) || fetch.Reached(err) {
+		if !fetch.Temporary(err) || !fetch.Reached(err) {
 			t.Errorf("got %v", err)
 		}
 		if took := time.Since(start); took > 10*time.Second {
